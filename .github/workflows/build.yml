@@ -20,11 +20,17 @@ jobs:
           java-version: '17'
 
 
-  - name: Android SDK hazirla
+      - name: Android SDK hazırla
+        shell: bash
         run: |
-          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
-          yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager "platforms;android-34" "build-tools;34.0.0" || true
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [[ ! -x "$sdkmanager" ]]; then
+            echo "::error::Android SDK Manager bulunamadı: $sdkmanager"
+            exit 1
+          fi
+          (set +o pipefail; yes | "$sdkmanager" --licenses > /dev/null)
+          "$sdkmanager" "platforms;android-34" "build-tools;34.0.0"
+
       - name: Proje dosyalarini olustur
         run: |
           mkdir -p turing/app/src/main/java/com/turing/login
@@ -80,10 +86,13 @@ jobs:
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
               <uses-permission android:name="android.permission.INTERNET" />
               <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+              <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+              <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+              <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
               <application
                   android:label="Turing Giriş"
                   android:icon="@drawable/ic_launcher"
-                  android:usesCleartextTraffic="true"
+                  android:networkSecurityConfig="@xml/network_security_config"
                   android:allowBackup="false">
                   <activity android:name=".MainActivity" android:exported="true">
                       <intent-filter>
@@ -93,7 +102,7 @@ jobs:
                   </activity>
                   <activity
                       android:name=".LoginActivity"
-                      android:exported="true"
+                      android:exported="false"
                       android:excludeFromRecents="true"
                       android:theme="@android:style/Theme.Translucent.NoTitleBar" />
                   <receiver android:name=".LoginWidget" android:exported="false">
@@ -108,112 +117,196 @@ jobs:
           </manifest>
           EOF
 
+          cat > app/src/main/res/xml/network_security_config.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <network-security-config>
+              <base-config cleartextTrafficPermitted="false" />
+              <domain-config cleartextTrafficPermitted="true">
+                  <domain>neverssl.com</domain>
+                  <domain>1.1.1.1</domain>
+                  <domain>172.34.0.1</domain>
+              </domain-config>
+          </network-security-config>
+          EOF
+
           cat > app/src/main/java/com/turing/login/Portal.java <<'EOF'
           package com.turing.login;
 
+          import android.Manifest;
           import android.content.Context;
+          import android.content.pm.PackageManager;
           import android.net.ConnectivityManager;
           import android.net.Network;
           import android.net.NetworkCapabilities;
+          import android.net.wifi.WifiInfo;
+          import android.net.wifi.WifiManager;
           import java.io.ByteArrayOutputStream;
+          import java.io.IOException;
           import java.io.InputStream;
           import java.io.OutputStream;
           import java.net.HttpURLConnection;
+          import java.net.Proxy;
           import java.net.URL;
           import java.net.URLEncoder;
+          import java.nio.charset.StandardCharsets;
+          import java.util.concurrent.atomic.AtomicBoolean;
           import java.util.regex.Matcher;
           import java.util.regex.Pattern;
 
-          public class Portal {
-              static final String[] PROBES = {"http://neverssl.com/", "http://1.1.1.1/"};
-              static final String AUTH = "http://172.34.0.1:1000/";
+          final class Portal {
+              private static final String[] PROBES = {"http://neverssl.com/", "http://1.1.1.1/"};
+              private static final String INTERNET_CHECK = "https://connectivitycheck.gstatic.com/generate_204";
+              private static final String AUTH = "http://172.34.0.1:1000/";
+              private static final Pattern PORTAL_URL = Pattern.compile(
+                      Pattern.quote(AUTH + "fgtauth?") + "([0-9a-fA-F]{16})(?=[\\s\"'<>]|$)");
+              private static final int BODY_LIMIT = 65536;
+              private static final AtomicBoolean LOGIN_RUNNING = new AtomicBoolean();
+
+              static boolean hasSsidPermission(Context context) {
+                  return context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)
+                          == PackageManager.PERMISSION_GRANTED;
+              }
 
               @SuppressWarnings("deprecation")
-              static Network findWifi(Context ctx) {
-                  ConnectivityManager cm = (ConnectivityManager) ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
-                  for (Network n : cm.getAllNetworks()) {
-                      NetworkCapabilities c = cm.getNetworkCapabilities(n);
-                      if (c != null && c.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return n;
+              private static boolean onTuring(Context context) {
+                  WifiManager manager = context.getSystemService(WifiManager.class);
+                  WifiInfo info = manager.getConnectionInfo();
+                  return info != null && "\"Turing\"".equals(info.getSSID());
+              }
+
+              @SuppressWarnings("deprecation")
+              private static Network findWifi(Context context) {
+                  ConnectivityManager manager = context.getSystemService(ConnectivityManager.class);
+                  Network wifi = null;
+                  for (Network network : manager.getAllNetworks()) {
+                      NetworkCapabilities caps = manager.getNetworkCapabilities(network);
+                      if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                              && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) {
+                          if (wifi != null) return null;
+                          wifi = network;
+                      }
+                  }
+                  return wifi;
+              }
+
+              private static String encode(String value) throws IOException {
+                  return URLEncoder.encode(value, "UTF-8");
+              }
+
+              private static final class Response {
+                  final int status;
+                  final String content;
+
+                  Response(int status, String content) {
+                      this.status = status;
+                      this.content = content;
+                  }
+              }
+
+              private static Response request(Network network, String url, String form) throws IOException {
+                  HttpURLConnection connection =
+                          (HttpURLConnection) network.openConnection(new URL(url), Proxy.NO_PROXY);
+                  try {
+                      connection.setInstanceFollowRedirects(false);
+                      connection.setConnectTimeout(5000);
+                      connection.setReadTimeout(7000);
+                      connection.setUseCaches(false);
+                      if (form != null) {
+                          byte[] data = form.getBytes(StandardCharsets.UTF_8);
+                          connection.setRequestMethod("POST");
+                          connection.setDoOutput(true);
+                          connection.setRequestProperty("Content-Type", "application/x-www-form-urlencoded");
+                          connection.setFixedLengthStreamingMode(data.length);
+                          try (OutputStream output = connection.getOutputStream()) {
+                              output.write(data);
+                          }
+                      }
+                      int status = connection.getResponseCode();
+                      String location = connection.getHeaderField("Location");
+                      String prefix = location == null ? "" : location + "\n";
+                      try (InputStream input = status >= 400
+                              ? connection.getErrorStream() : connection.getInputStream()) {
+                          if (input == null) return new Response(status, prefix);
+                          ByteArrayOutputStream output = new ByteArrayOutputStream();
+                          byte[] buffer = new byte[4096];
+                          while (output.size() < BODY_LIMIT) {
+                              int count = input.read(buffer, 0, Math.min(buffer.length, BODY_LIMIT - output.size()));
+                              if (count == -1) break;
+                              output.write(buffer, 0, count);
+                          }
+                          return new Response(status, prefix + output.toString("UTF-8"));
+                      }
+                  } finally {
+                      connection.disconnect();
+                  }
+              }
+
+              private static String findPortalMagic(Network wifi) {
+                  for (String url : PROBES) {
+                      try {
+                          Response response = request(wifi, url, null);
+                          if (response.status >= 200 && response.status < 400) {
+                              Matcher matcher = PORTAL_URL.matcher(response.content);
+                              if (matcher.find()) return matcher.group(1);
+                          }
+                      } catch (IOException ignored) {
+                          // Try the next probe on the same Wi-Fi network.
+                      }
                   }
                   return null;
               }
 
-              static String enc(String s) throws Exception {
-                  return URLEncoder.encode(s, "UTF-8");
-              }
-
-              static String request(Network net, String url, String postBody) throws Exception {
-                  HttpURLConnection c = (HttpURLConnection) net.openConnection(new URL(url));
+              private static boolean isOnline(Network wifi) {
                   try {
-                      c.setInstanceFollowRedirects(false);
-                      c.setConnectTimeout(5000);
-                      c.setReadTimeout(7000);
-                      c.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/120.0 Mobile Safari/537.36");
-                      if (postBody != null) {
-                          byte[] data = postBody.getBytes("UTF-8");
-                          c.setRequestMethod("POST");
-                          c.setDoOutput(true);
-                          c.setRequestProperty("Content-Type", "application/x-www-form-urlencoded");
-                          c.setFixedLengthStreamingMode(data.length);
-                          OutputStream o = c.getOutputStream();
-                          o.write(data);
-                          o.close();
-                      }
-                      int code = c.getResponseCode();
-                      String loc = c.getHeaderField("Location");
-                      InputStream in = code >= 400 ? c.getErrorStream() : c.getInputStream();
-                      String body = "";
-                      if (in != null) {
-                          ByteArrayOutputStream out = new ByteArrayOutputStream();
-                          byte[] buf = new byte[4096];
-                          int n, total = 0;
-                          while ((n = in.read(buf)) > 0 && total < 65536) {
-                              out.write(buf, 0, n);
-                              total += n;
-                          }
-                          in.close();
-                          body = out.toString("UTF-8");
-                      }
-                      return (loc != null ? loc + "\n" : "") + body;
-                  } finally {
-                      c.disconnect();
+                      return request(wifi, INTERNET_CHECK, null).status == HttpURLConnection.HTTP_NO_CONTENT;
+                  } catch (IOException ignored) {
+                      return false;
                   }
               }
 
-              static String probe(Network net) throws Exception {
-                  Exception last = null;
-                  for (String p : PROBES) {
-                      try {
-                          return request(net, p, null);
-                      } catch (Exception e) {
-                          last = e;
-                      }
-                  }
-                  throw last;
-              }
-
-              public static String login(Context ctx, String tckn, String pass) {
+              static String login(Context context, String tckn, String password) {
+                  if (!LOGIN_RUNNING.compareAndSet(false, true)) return "Giriş zaten deneniyor";
                   try {
-                      Network wifi = findWifi(ctx);
-                      if (wifi == null) return "Wi-Fi'ye bağlı değilsin";
-                      String page = probe(wifi);
-                      Matcher m = Pattern.compile("fgtauth\\?([0-9a-fA-F]+)").matcher(page);
-                      if (!m.find()) return "Zaten internettesin ✅";
-                      String magic = m.group(1);
-                      request(wifi, AUTH + "fgtauth?" + magic, null);
-                      String resp = request(wifi, AUTH,
-                              "magic=" + enc(magic)
+                      Network wifi = findWifi(context);
+                      if (wifi == null) return "Turing için tek bir Wi-Fi bağlantısı gerekli";
+                      if (!hasSsidPermission(context) || !onTuring(context)) {
+                          return "Turing Wi-Fi adını doğrulayamadım. Ağı ve konum ayarlarını kontrol et.";
+                      }
+
+                      String magic = findPortalMagic(wifi);
+                      if (magic == null) {
+                          return isOnline(wifi) ? "Wi-Fi internete bağlı" : "Turing portalı veya internet doğrulanamadı";
+                      }
+
+                      Response preparation = request(wifi, AUTH + "fgtauth?" + magic, null);
+                      if (preparation.status < 200 || preparation.status >= 400) {
+                          return "Turing portalı yanıt vermedi (HTTP " + preparation.status + ")";
+                      }
+                      if (!wifi.equals(findWifi(context)) || !onTuring(context)) {
+                          return "Giriş sırasında Wi-Fi bağlantısı değişti";
+                      }
+                      Response response = request(wifi, AUTH,
+                              "magic=" + encode(magic)
                               + "&regselect=%23"
-                              + "&username=" + enc(tckn)
-                              + "&password=" + enc(pass)
-                              + "&subbutton=" + enc("Giriş"));
-                      if (resp.contains("Auth=Failed")) return "Giriş başarısız: şifre yanlış ya da süresi dolmuş";
+                              + "&username=" + encode(tckn)
+                              + "&password=" + encode(password)
+                              + "&subbutton=" + encode("Giriş"));
+                      if (response.content.contains("Auth=Failed")) {
+                          return "Giriş reddedildi. SMS şifresini ve geçerlilik süresini kontrol et.";
+                      }
+                      if (response.status < 200 || response.status >= 400) {
+                          return "Turing giriş isteği başarısız (HTTP " + response.status + ")";
+                      }
                       Thread.sleep(1000);
-                      String again = probe(wifi);
-                      if (again.contains("fgtauth")) return "Giriş tamamlanmadı, tekrar dene";
-                      return "Giriş yapıldı ✅";
-                  } catch (Exception e) {
-                      return "Hata: " + e;
+                      if (isOnline(wifi) && findPortalMagic(wifi) == null) return "Giriş yapıldı";
+                      return "Giriş sonucu doğrulanamadı. Turing portalını kontrol et.";
+                  } catch (InterruptedException error) {
+                      Thread.currentThread().interrupt();
+                      return "Giriş denemesi kesildi";
+                  } catch (IOException | SecurityException error) {
+                      return "Turing portalına bağlanılamadı";
+                  } finally {
+                      LOGIN_RUNNING.set(false);
                   }
               }
           }
@@ -235,8 +328,8 @@ jobs:
                   SharedPreferences p = getSharedPreferences("cfg", MODE_PRIVATE);
                   final String t = p.getString("tckn", "");
                   final String s = p.getString("sifre", "");
-                  if (t.isEmpty() || s.isEmpty()) {
-                      Toast.makeText(this, "Önce uygulamayı açıp TCKN ve şifreyi gir", Toast.LENGTH_LONG).show();
+                  if (t.isEmpty() || s.isEmpty() || !Portal.hasSsidPermission(this)) {
+                      Toast.makeText(this, "Önce Turing Giriş ayarlarını tamamla", Toast.LENGTH_LONG).show();
                       startActivity(new Intent(this, MainActivity.class));
                       finish();
                       return;
@@ -256,6 +349,7 @@ jobs:
           cat > app/src/main/java/com/turing/login/MainActivity.java <<'EOF'
           package com.turing.login;
 
+          import android.Manifest;
           import android.app.Activity;
           import android.content.Context;
           import android.content.SharedPreferences;
@@ -290,7 +384,7 @@ jobs:
 
                   final EditText sifre = new EditText(this);
                   sifre.setHint("SMS şifresi (her sabah güncelle)");
-                  sifre.setInputType(InputType.TYPE_CLASS_TEXT);
+                  sifre.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
                   sifre.setText(p.getString("sifre", ""));
                   root.addView(sifre);
 
@@ -302,12 +396,28 @@ jobs:
                   go.setOnClickListener(v -> {
                       final String t = tckn.getText().toString().trim();
                       final String s = sifre.getText().toString().trim();
+                      if (!t.matches("[0-9]{11}") || s.isEmpty()) {
+                          durum.setText("11 haneli TCKN ve SMS şifresini gir.");
+                          return;
+                      }
                       p.edit().putString("tckn", t).putString("sifre", s).apply();
+                      if (!Portal.hasSsidPermission(this)) {
+                          durum.setText("Turing ağ adını okumak için kesin konum izni ver ve tekrar dokun.");
+                          requestPermissions(new String[] {
+                                  Manifest.permission.ACCESS_FINE_LOCATION,
+                                  Manifest.permission.ACCESS_COARSE_LOCATION
+                          }, 1);
+                          return;
+                      }
                       durum.setText("Deneniyor…");
+                      go.setEnabled(false);
                       final Context app = getApplicationContext();
                       new Thread(() -> {
                           final String r = Portal.login(app, t, s);
-                          runOnUiThread(() -> durum.setText(r));
+                          runOnUiThread(() -> {
+                              durum.setText(r);
+                              go.setEnabled(true);
+                          });
                       }).start();
                   });
                   root.addView(go);
@@ -406,7 +516,7 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '8.9'
+          gradle-version: '8.7'
 
       - name: APK derle
         working-directory: turing
