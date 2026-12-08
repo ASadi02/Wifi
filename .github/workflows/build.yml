@@ -1,0 +1,427 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: android-actions/setup-android@v3
+
+      - name: SDK paketleri
+        run: sdkmanager "platforms;android-34" "build-tools;34.0.0"
+
+      - name: Proje dosyalarini olustur
+        run: |
+          mkdir -p turing/app/src/main/java/com/turing/login
+          mkdir -p turing/app/src/main/res/layout turing/app/src/main/res/xml turing/app/src/main/res/drawable
+          cd turing
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "TuringGiris"
+          include ':app'
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+          }
+          EOF
+
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2048m
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application'
+          }
+          android {
+              namespace 'com.turing.login'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.turing.login'
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          }
+          tasks.withType(JavaCompile).configureEach { options.encoding = 'UTF-8' }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+              <application
+                  android:label="Turing Giriş"
+                  android:icon="@drawable/ic_launcher"
+                  android:usesCleartextTraffic="true"
+                  android:allowBackup="false">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <activity
+                      android:name=".LoginActivity"
+                      android:exported="true"
+                      android:excludeFromRecents="true"
+                      android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+                  <receiver android:name=".LoginWidget" android:exported="false">
+                      <intent-filter>
+                          <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.appwidget.provider"
+                          android:resource="@xml/widget_info" />
+                  </receiver>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/com/turing/login/Portal.java <<'EOF'
+          package com.turing.login;
+
+          import android.content.Context;
+          import android.net.ConnectivityManager;
+          import android.net.Network;
+          import android.net.NetworkCapabilities;
+          import java.io.ByteArrayOutputStream;
+          import java.io.InputStream;
+          import java.io.OutputStream;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import java.net.URLEncoder;
+          import java.util.regex.Matcher;
+          import java.util.regex.Pattern;
+
+          public class Portal {
+              static final String[] PROBES = {"http://neverssl.com/", "http://1.1.1.1/"};
+              static final String AUTH = "http://172.34.0.1:1000/";
+
+              @SuppressWarnings("deprecation")
+              static Network findWifi(Context ctx) {
+                  ConnectivityManager cm = (ConnectivityManager) ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
+                  for (Network n : cm.getAllNetworks()) {
+                      NetworkCapabilities c = cm.getNetworkCapabilities(n);
+                      if (c != null && c.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return n;
+                  }
+                  return null;
+              }
+
+              static String enc(String s) throws Exception {
+                  return URLEncoder.encode(s, "UTF-8");
+              }
+
+              static String request(Network net, String url, String postBody) throws Exception {
+                  HttpURLConnection c = (HttpURLConnection) net.openConnection(new URL(url));
+                  try {
+                      c.setInstanceFollowRedirects(false);
+                      c.setConnectTimeout(5000);
+                      c.setReadTimeout(7000);
+                      c.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/120.0 Mobile Safari/537.36");
+                      if (postBody != null) {
+                          byte[] data = postBody.getBytes("UTF-8");
+                          c.setRequestMethod("POST");
+                          c.setDoOutput(true);
+                          c.setRequestProperty("Content-Type", "application/x-www-form-urlencoded");
+                          c.setFixedLengthStreamingMode(data.length);
+                          OutputStream o = c.getOutputStream();
+                          o.write(data);
+                          o.close();
+                      }
+                      int code = c.getResponseCode();
+                      String loc = c.getHeaderField("Location");
+                      InputStream in = code >= 400 ? c.getErrorStream() : c.getInputStream();
+                      String body = "";
+                      if (in != null) {
+                          ByteArrayOutputStream out = new ByteArrayOutputStream();
+                          byte[] buf = new byte[4096];
+                          int n, total = 0;
+                          while ((n = in.read(buf)) > 0 && total < 65536) {
+                              out.write(buf, 0, n);
+                              total += n;
+                          }
+                          in.close();
+                          body = out.toString("UTF-8");
+                      }
+                      return (loc != null ? loc + "\n" : "") + body;
+                  } finally {
+                      c.disconnect();
+                  }
+              }
+
+              static String probe(Network net) throws Exception {
+                  Exception last = null;
+                  for (String p : PROBES) {
+                      try {
+                          return request(net, p, null);
+                      } catch (Exception e) {
+                          last = e;
+                      }
+                  }
+                  throw last;
+              }
+
+              public static String login(Context ctx, String tckn, String pass) {
+                  try {
+                      Network wifi = findWifi(ctx);
+                      if (wifi == null) return "Wi-Fi'ye bağlı değilsin";
+                      String page = probe(wifi);
+                      Matcher m = Pattern.compile("fgtauth\\?([0-9a-fA-F]+)").matcher(page);
+                      if (!m.find()) return "Zaten internettesin ✅";
+                      String magic = m.group(1);
+                      request(wifi, AUTH + "fgtauth?" + magic, null);
+                      String resp = request(wifi, AUTH,
+                              "magic=" + enc(magic)
+                              + "&regselect=%23"
+                              + "&username=" + enc(tckn)
+                              + "&password=" + enc(pass)
+                              + "&subbutton=" + enc("Giriş"));
+                      if (resp.contains("Auth=Failed")) return "Giriş başarısız: şifre yanlış ya da süresi dolmuş";
+                      Thread.sleep(1000);
+                      String again = probe(wifi);
+                      if (again.contains("fgtauth")) return "Giriş tamamlanmadı, tekrar dene";
+                      return "Giriş yapıldı ✅";
+                  } catch (Exception e) {
+                      return "Hata: " + e;
+                  }
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/turing/login/LoginActivity.java <<'EOF'
+          package com.turing.login;
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.os.Bundle;
+          import android.widget.Toast;
+
+          public class LoginActivity extends Activity {
+              @Override
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  SharedPreferences p = getSharedPreferences("cfg", MODE_PRIVATE);
+                  final String t = p.getString("tckn", "");
+                  final String s = p.getString("sifre", "");
+                  if (t.isEmpty() || s.isEmpty()) {
+                      Toast.makeText(this, "Önce uygulamayı açıp TCKN ve şifreyi gir", Toast.LENGTH_LONG).show();
+                      startActivity(new Intent(this, MainActivity.class));
+                      finish();
+                      return;
+                  }
+                  Toast.makeText(this, "Giriş deneniyor…", Toast.LENGTH_SHORT).show();
+                  new Thread(() -> {
+                      final String r = Portal.login(getApplicationContext(), t, s);
+                      runOnUiThread(() -> {
+                          Toast.makeText(getApplicationContext(), r, Toast.LENGTH_LONG).show();
+                          finish();
+                      });
+                  }).start();
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/turing/login/MainActivity.java <<'EOF'
+          package com.turing.login;
+
+          import android.app.Activity;
+          import android.content.Context;
+          import android.content.SharedPreferences;
+          import android.os.Bundle;
+          import android.text.InputType;
+          import android.widget.Button;
+          import android.widget.EditText;
+          import android.widget.LinearLayout;
+          import android.widget.TextView;
+
+          public class MainActivity extends Activity {
+              @Override
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  final SharedPreferences p = getSharedPreferences("cfg", MODE_PRIVATE);
+                  int pad = (int) (20 * getResources().getDisplayMetrics().density);
+
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setPadding(pad, pad * 2, pad, pad);
+
+                  TextView title = new TextView(this);
+                  title.setText("Turing Giriş");
+                  title.setTextSize(24);
+                  root.addView(title);
+
+                  final EditText tckn = new EditText(this);
+                  tckn.setHint("TCKN");
+                  tckn.setInputType(InputType.TYPE_CLASS_NUMBER);
+                  tckn.setText(p.getString("tckn", ""));
+                  root.addView(tckn);
+
+                  final EditText sifre = new EditText(this);
+                  sifre.setHint("SMS şifresi (her sabah güncelle)");
+                  sifre.setInputType(InputType.TYPE_CLASS_TEXT);
+                  sifre.setText(p.getString("sifre", ""));
+                  root.addView(sifre);
+
+                  final TextView durum = new TextView(this);
+                  durum.setPadding(0, pad, 0, pad);
+
+                  Button go = new Button(this);
+                  go.setText("Kaydet ve giriş yap");
+                  go.setOnClickListener(v -> {
+                      final String t = tckn.getText().toString().trim();
+                      final String s = sifre.getText().toString().trim();
+                      p.edit().putString("tckn", t).putString("sifre", s).apply();
+                      durum.setText("Deneniyor…");
+                      final Context app = getApplicationContext();
+                      new Thread(() -> {
+                          final String r = Portal.login(app, t, s);
+                          runOnUiThread(() -> durum.setText(r));
+                      }).start();
+                  });
+                  root.addView(go);
+                  root.addView(durum);
+
+                  TextView ipucu = new TextView(this);
+                  ipucu.setText("Tek dokunuş için: ana ekrana uzun bas → Widget'lar → Turing Giriş.");
+                  root.addView(ipucu);
+
+                  setContentView(root);
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/turing/login/LoginWidget.java <<'EOF'
+          package com.turing.login;
+
+          import android.app.PendingIntent;
+          import android.appwidget.AppWidgetManager;
+          import android.appwidget.AppWidgetProvider;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.widget.RemoteViews;
+
+          public class LoginWidget extends AppWidgetProvider {
+              @Override
+              public void onUpdate(Context ctx, AppWidgetManager mgr, int[] ids) {
+                  Intent i = new Intent(ctx, LoginActivity.class);
+                  PendingIntent pi = PendingIntent.getActivity(ctx, 0, i,
+                          PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+                  for (int id : ids) {
+                      RemoteViews rv = new RemoteViews(ctx.getPackageName(), R.layout.widget);
+                      rv.setOnClickPendingIntent(R.id.btn, pi);
+                      mgr.updateAppWidget(id, rv);
+                  }
+              }
+          }
+          EOF
+
+          cat > app/src/main/res/layout/widget.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:id="@+id/btn"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:gravity="center"
+              android:orientation="vertical"
+              android:background="@drawable/widget_bg">
+              <TextView
+                  android:layout_width="wrap_content"
+                  android:layout_height="wrap_content"
+                  android:text="Turing Giriş"
+                  android:textColor="#FFFFFF"
+                  android:textSize="16sp"
+                  android:textStyle="bold" />
+          </LinearLayout>
+          EOF
+
+          cat > app/src/main/res/drawable/widget_bg.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android">
+              <solid android:color="#0288D1" />
+              <corners android:radius="18dp" />
+          </shape>
+          EOF
+
+          cat > app/src/main/res/drawable/ic_launcher.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="96dp"
+              android:height="96dp"
+              android:viewportWidth="24"
+              android:viewportHeight="24">
+              <path
+                  android:fillColor="#0288D1"
+                  android:pathData="M2,12a10,10 0 1,0 20,0a10,10 0 1,0 -20,0z" />
+              <path
+                  android:strokeColor="#FFFFFF"
+                  android:strokeWidth="2.2"
+                  android:strokeLineCap="round"
+                  android:strokeLineJoin="round"
+                  android:pathData="M7,12.5l3.2,3.2L17,9" />
+          </vector>
+          EOF
+
+          cat > app/src/main/res/xml/widget_info.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+              android:minWidth="110dp"
+              android:minHeight="40dp"
+              android:updatePeriodMillis="0"
+              android:initialLayout="@layout/widget"
+              android:resizeMode="horizontal|vertical"
+              android:widgetCategory="home_screen" />
+          EOF
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: APK derle
+        working-directory: turing
+        run: |
+          gradle assembleDebug --no-daemon --stacktrace
+          cp app/build/outputs/apk/debug/app-debug.apk TuringGiris.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TuringGiris-apk
+          path: turing/TuringGiris.apk
+
+      - name: Releases'e yükle
+        continue-on-error: true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ github.run_number }}
+          name: Turing Giriş v${{ github.run_number }}
+          files: turing/TuringGiris.apk
