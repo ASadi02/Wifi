@@ -184,9 +184,20 @@ jobs:
               @SuppressWarnings("deprecation")
               static Network findWifi(Context context) {
                   ConnectivityManager manager = context.getSystemService(ConnectivityManager.class);
-                  Network wifi = context.getSystemService(WifiManager.class).getCurrentNetwork();
-                  NetworkCapabilities caps = wifi == null ? null : manager.getNetworkCapabilities(wifi);
-                  return caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ? wifi : null;
+                  Network candidate = null;
+                  int count = 0;
+                  for (Network network : manager.getAllNetworks()) {
+                      NetworkCapabilities caps = manager.getNetworkCapabilities(network);
+                      if (caps == null || !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                              || !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) continue;
+                      candidate = network;
+                      count++;
+                      if (android.os.Build.VERSION.SDK_INT >= 29 && caps.getTransportInfo() instanceof WifiInfo) {
+                          WifiInfo info = (WifiInfo) caps.getTransportInfo();
+                          if ("\"Turing\"".equals(info.getSSID())) return network;
+                      }
+                  }
+                  return count == 1 ? candidate : null;
               }
 
               static Network awaitWifi(Context context) throws InterruptedException {
@@ -492,6 +503,12 @@ jobs:
                           : Build.VERSION.SDK_INT >= 26 ? PendingIntent.getForegroundService(ctx, 0, intent, flags)
                           : PendingIntent.getService(ctx, 0, intent, flags);
                   RemoteViews views = new RemoteViews(ctx.getPackageName(), register ? R.layout.register_widget : R.layout.widget);
+                  if (!register) {
+                      String state = ctx.getSharedPreferences("cfg", Context.MODE_PRIVATE).getString("state", "");
+                      int icon = state.equals("ok") ? R.drawable.login_success : state.equals("busy") ? R.drawable.login_pending
+                              : state.equals("error") ? R.drawable.login_error : R.drawable.ic_launcher;
+                      views.setImageViewResource(R.id.btn, icon);
+                  }
                   views.setOnClickPendingIntent(R.id.btn, tap);
                   for (int id : ids) manager.updateAppWidget(id, views);
               }
@@ -568,6 +585,7 @@ jobs:
                       return START_NOT_STICKY;
                   }
                   busy = true;
+                  updateIcon("busy");
                   SharedPreferences cfg = getSharedPreferences("cfg", MODE_PRIVATE);
                   new Thread(() -> {
                       String t = cfg.getString("tckn", ""), s = cfg.getString("sifre", "");
@@ -579,9 +597,16 @@ jobs:
                   }).start();
                   return START_NOT_STICKY;
               }
+              private void updateIcon(String state) {
+                  getSharedPreferences("cfg", MODE_PRIVATE).edit().putString("state", state).apply();
+                  android.appwidget.AppWidgetManager manager = android.appwidget.AppWidgetManager.getInstance(this);
+                  int[] ids = manager.getAppWidgetIds(new ComponentName(this, LoginWidget.class));
+                  new LoginWidget().onUpdate(this, manager, ids);
+              }
               private void finishLogin(String result) {
                   getSharedPreferences("cfg", MODE_PRIVATE).edit().putString("son", result).apply();
                   Toast.makeText(this, result, Toast.LENGTH_LONG).show();
+                  updateIcon(result.startsWith("Giriş yapıldı") || result.startsWith("Wi-Fi internete bağlı") ? "ok" : "error");
                   stopForeground(true);
                   stopSelf();
               }
@@ -794,6 +819,36 @@ jobs:
                   super.onDestroy();
               }
           }
+          EOF
+
+          cat > app/src/main/res/drawable/login_success.xml <<'EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="44dp" android:height="44dp" android:viewportWidth="48" android:viewportHeight="48">
+              <path android:fillColor="#194DA9" android:pathData="M24,2a22,22 0,1 0,0 44a22,22 0,1 0,0 -44"/>
+              <path android:fillColor="@android:color/transparent" android:strokeColor="#FFFFFF" android:strokeWidth="2.8" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M10,19q14,-13 28,0 M15,25q9,-9 18,0 M20,31q4,-4 8,0"/>
+              <path android:fillColor="#9FE8FF" android:pathData="M24,33a2,2 0,1 0,0 4a2,2 0,1 0,0 -4"/>
+              <path android:fillColor="#007C63" android:strokeColor="#FFFFFF" android:strokeWidth="1.4" android:pathData="M35,25a10,10 0,1 0,0 20a10,10 0,1 0,0 -20"/>
+              <path android:fillColor="@android:color/transparent" android:strokeColor="#FFFFFF" android:strokeLineCap="round" android:strokeLineJoin="round" android:strokeWidth="2.4" android:pathData="M31,35l3,3l6,-7"/>
+          </vector>
+          EOF
+
+          cat > app/src/main/res/drawable/login_pending.xml <<'EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="44dp" android:height="44dp" android:viewportWidth="48" android:viewportHeight="48">
+              <path android:fillColor="#194DA9" android:pathData="M24,2a22,22 0,1 0,0 44a22,22 0,1 0,0 -44"/>
+              <path android:fillColor="@android:color/transparent" android:strokeColor="#FFFFFF" android:strokeWidth="2.8" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M10,19q14,-13 28,0 M15,25q9,-9 18,0 M20,31q4,-4 8,0"/>
+              <path android:fillColor="#9FE8FF" android:pathData="M24,33a2,2 0,1 0,0 4a2,2 0,1 0,0 -4"/>
+              <path android:fillColor="#886121" android:strokeColor="#FFFFFF" android:strokeWidth="1.4" android:pathData="M35,25a10,10 0,1 0,0 20a10,10 0,1 0,0 -20"/>
+              <path android:fillColor="@android:color/transparent" android:strokeColor="#FFFFFF" android:strokeLineCap="round" android:strokeLineJoin="round" android:strokeWidth="2.4" android:pathData="M35,30v5l3,2"/>
+          </vector>
+          EOF
+
+          cat > app/src/main/res/drawable/login_error.xml <<'EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="44dp" android:height="44dp" android:viewportWidth="48" android:viewportHeight="48">
+              <path android:fillColor="#194DA9" android:pathData="M24,2a22,22 0,1 0,0 44a22,22 0,1 0,0 -44"/>
+              <path android:fillColor="@android:color/transparent" android:strokeColor="#FFFFFF" android:strokeWidth="2.8" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M10,19q14,-13 28,0 M15,25q9,-9 18,0 M20,31q4,-4 8,0"/>
+              <path android:fillColor="#9FE8FF" android:pathData="M24,33a2,2 0,1 0,0 4a2,2 0,1 0,0 -4"/>
+              <path android:fillColor="#B8492F" android:strokeColor="#FFFFFF" android:strokeWidth="1.4" android:pathData="M35,25a10,10 0,1 0,0 20a10,10 0,1 0,0 -20"/>
+              <path android:fillColor="@android:color/transparent" android:strokeColor="#FFFFFF" android:strokeLineCap="round" android:strokeLineJoin="round" android:strokeWidth="2.4" android:pathData="M35,30v5 M35,38v0.1"/>
+          </vector>
           EOF
 
       - uses: gradle/actions/setup-gradle@v4
