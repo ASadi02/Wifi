@@ -71,14 +71,15 @@ jobs:
                   applicationId 'com.turing.login'
                   minSdk 24
                   targetSdk 34
-                  versionCode 2
-                  versionName '2.0'
+                  versionCode 3
+                  versionName '3.0'
               }
               compileOptions {
                   sourceCompatibility JavaVersion.VERSION_17
                   targetCompatibility JavaVersion.VERSION_17
               }
           }
+          dependencies { implementation 'org.jsoup:jsoup:1.18.3' }
           tasks.withType(JavaCompile).configureEach { options.encoding = 'UTF-8' }
           EOF
 
@@ -94,6 +95,7 @@ jobs:
               <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
               <application
                   android:label="Turing Giriş"
                   android:icon="@drawable/ic_launcher"
@@ -210,21 +212,30 @@ jobs:
                   return findWifi(context);
               }
 
-              private static String encode(String value) throws IOException {
+              static String encode(String value) throws IOException {
                   return URLEncoder.encode(value, "UTF-8");
               }
 
-              private static final class Response {
+              static final class Response {
                   final int status;
                   final String content;
 
-                  Response(int status, String content) {
+                  final String location;
+                  final String body;
+
+                  Response(int status, String location, String body) {
                       this.status = status;
-                      this.content = content;
+                      this.location = location;
+                      this.body = body;
+                      this.content = (location == null ? "" : location + "\n") + body;
                   }
               }
 
               private static Response request(Network network, String url, String form) throws IOException {
+                  return request(network, url, form, null, null);
+              }
+
+              static Response request(Network network, String url, String form, java.net.CookieManager cookies, String referer) throws IOException {
                   HttpURLConnection connection =
                           (HttpURLConnection) network.openConnection(new URL(url), Proxy.NO_PROXY);
                   try {
@@ -232,6 +243,16 @@ jobs:
                       connection.setConnectTimeout(3000);
                       connection.setReadTimeout(4000);
                       connection.setUseCaches(false);
+                      java.net.URI uri = java.net.URI.create(url);
+                      if (cookies != null) {
+                          for (java.util.Map.Entry<String, java.util.List<String>> header : cookies.get(uri, java.util.Collections.emptyMap()).entrySet()) {
+                              for (String value : header.getValue()) connection.addRequestProperty(header.getKey(), value);
+                          }
+                      }
+                      if (referer != null) {
+                          connection.setRequestProperty("Referer", referer);
+                          connection.setRequestProperty("Origin", "http://192.168.1.20");
+                      }
                       if (form != null) {
                           byte[] data = form.getBytes(StandardCharsets.UTF_8);
                           connection.setRequestMethod("POST");
@@ -244,10 +265,13 @@ jobs:
                       }
                       int status = connection.getResponseCode();
                       String location = connection.getHeaderField("Location");
-                      String prefix = location == null ? "" : location + "\n";
+                      if (cookies != null) cookies.put(uri, connection.getHeaderFields());
+                      if (status == HttpURLConnection.HTTP_NO_CONTENT || (status >= 300 && status < 400 && location != null)) {
+                          return new Response(status, location, "");
+                      }
                       try (InputStream input = status >= 400
                               ? connection.getErrorStream() : connection.getInputStream()) {
-                          if (input == null) return new Response(status, prefix);
+                          if (input == null) return new Response(status, location, "");
                           ByteArrayOutputStream output = new ByteArrayOutputStream();
                           byte[] buffer = new byte[4096];
                           while (output.size() < BODY_LIMIT) {
@@ -255,26 +279,31 @@ jobs:
                               if (count == -1) break;
                               output.write(buffer, 0, count);
                           }
-                          return new Response(status, prefix + output.toString("UTF-8"));
+                          return new Response(status, location, output.toString("UTF-8"));
                       }
                   } finally {
                       connection.disconnect();
                   }
               }
 
-              static String findPortalMagic(Network wifi) {
+              static String findPortalMagic(Network wifi) throws InterruptedException {
+                  java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(PROBES.length);
+                  java.util.List<java.util.concurrent.Callable<String>> tasks = new java.util.ArrayList<>();
                   for (String url : PROBES) {
-                      try {
+                      tasks.add(() -> {
                           Response response = request(wifi, url, null);
-                          if (response.status >= 200 && response.status < 400) {
-                              Matcher matcher = PORTAL_URL.matcher(response.content);
-                              if (matcher.find()) return matcher.group(1);
-                          }
-                      } catch (IOException ignored) {
-                          // Try the next probe on the same Wi-Fi network.
-                      }
+                          Matcher matcher = PORTAL_URL.matcher(response.content);
+                          if (response.status >= 200 && response.status < 400 && matcher.find()) return matcher.group(1);
+                          throw new IOException("Portal probe did not match");
+                      });
                   }
-                  return null;
+                  try {
+                      return pool.invokeAny(tasks, 3200, java.util.concurrent.TimeUnit.MILLISECONDS);
+                  } catch (java.util.concurrent.ExecutionException | java.util.concurrent.TimeoutException e) {
+                      return null;
+                  } finally {
+                      pool.shutdownNow();
+                  }
               }
 
               private static boolean isOnline(Network wifi) {
@@ -415,6 +444,13 @@ jobs:
                       }).start();
                   });
                   root.addView(go);
+                  sifre.setSingleLine();
+                  sifre.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_GO);
+                  sifre.setOnEditorActionListener((field, action, event) -> {
+                      if (action != android.view.inputmethod.EditorInfo.IME_ACTION_GO) return false;
+                      go.performClick();
+                      return true;
+                  });
                   Button permission = new Button(this);
                   permission.setText("Wi-Fi adını okumaya izin ver");
                   permission.setOnClickListener(v -> requestPermissions(new String[] {
@@ -458,6 +494,18 @@ jobs:
                       fields[i].setText(p.getString(keys[i], ""));
                       root.addView(fields[i]);
                   }
+                  android.widget.CheckBox consent = new android.widget.CheckBox(this);
+                  consent.setText("Portalın KVKK ve kullanım koşullarını okudum. Kayıt widget’ına dokunduğumda bilgilerimle formu gönder.");
+                  consent.setChecked(p.getBoolean("auto_register", false));
+                  consent.setOnCheckedChangeListener((button, checked) -> p.edit().putBoolean("auto_register", checked).apply());
+                  root.addView(consent);
+                  Button alerts = new Button(this);
+                  alerts.setText("SMS şifresini bildirimden girmeyi etkinleştir");
+                  alerts.setOnClickListener(v -> {
+                      if (android.os.Build.VERSION.SDK_INT >= 33) requestPermissions(
+                              new String[]{Manifest.permission.POST_NOTIFICATIONS}, 3);
+                  });
+                  if (android.os.Build.VERSION.SDK_INT >= 33) root.addView(alerts);
                   Button save = new Button(this);
                   save.setText("Kayıt bilgilerini cihazda sakla");
                   save.setOnClickListener(v -> {
@@ -469,7 +517,7 @@ jobs:
                   });
                   root.addView(save);
                   Button register = new Button(this);
-                  register.setText("Günlük kayıt formunu aç");
+                  register.setText("Portalı elle aç ve KVKK belgesini oku");
                   register.setOnClickListener(v -> startActivity(new android.content.Intent(this, RegisterActivity.class)));
                   root.addView(register);
                   durum.setText(p.getString("son", ""));
@@ -498,16 +546,19 @@ jobs:
               public void onUpdate(Context ctx, AppWidgetManager manager, int[] ids) {
                   boolean register = this instanceof RegisterWidget;
                   int flags = PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE;
-                  Intent intent = new Intent(ctx, register ? RegisterActivity.class : LoginService.class);
-                  PendingIntent tap = register ? PendingIntent.getActivity(ctx, 0, intent, flags)
-                          : Build.VERSION.SDK_INT >= 26 ? PendingIntent.getForegroundService(ctx, 0, intent, flags)
-                          : PendingIntent.getService(ctx, 0, intent, flags);
+                  PendingIntent tap = LoginService.tap(ctx, register ? LoginService.REGISTER : LoginService.LOGIN, flags);
                   RemoteViews views = new RemoteViews(ctx.getPackageName(), register ? R.layout.register_widget : R.layout.widget);
                   if (!register) {
                       String state = ctx.getSharedPreferences("cfg", Context.MODE_PRIVATE).getString("state", "");
                       int icon = state.equals("ok") ? R.drawable.login_success : state.equals("busy") ? R.drawable.login_pending
                               : state.equals("error") ? R.drawable.login_error : R.drawable.ic_launcher;
                       views.setImageViewResource(R.id.btn, icon);
+                  }
+                  if (register) {
+                      String state = ctx.getSharedPreferences("cfg", Context.MODE_PRIVATE).getString("register_state", "");
+                      if (state.equals("busy")) views.setImageViewResource(R.id.btn, R.drawable.login_pending);
+                      if (state.equals("ok")) views.setImageViewResource(R.id.btn, R.drawable.login_success);
+                      if (state.equals("error")) views.setImageViewResource(R.id.btn, R.drawable.login_error);
                   }
                   views.setOnClickPendingIntent(R.id.btn, tap);
                   for (int id : ids) manager.updateAppWidget(id, views);
@@ -568,45 +619,90 @@ jobs:
           import android.widget.Toast;
 
           public class LoginService extends Service {
+              static final String REGISTER = "com.turing.login.REGISTER";
+              static final String LOGIN = "com.turing.login.LOGIN";
+              private static final String SMS = "sms";
               private boolean busy;
+
+              static PendingIntent tap(Context context, String action, int flags) {
+                  Intent intent = new Intent(context, LoginService.class).setAction(action);
+                  return Build.VERSION.SDK_INT >= 26 ? PendingIntent.getForegroundService(context, 0, intent, flags)
+                          : PendingIntent.getService(context, 0, intent, flags);
+              }
+
               public IBinder onBind(Intent intent) { return null; }
+
               public int onStartCommand(Intent intent, int flags, int id) {
                   if (busy) return START_NOT_STICKY;
-                  Notification.Builder builder;
-                  if (Build.VERSION.SDK_INT >= 26) {
-                      getSystemService(NotificationManager.class).createNotificationChannel(
-                              new NotificationChannel("login", "Turing girişi", NotificationManager.IMPORTANCE_LOW));
-                      builder = new Notification.Builder(this, "login");
-                  } else builder = new Notification.Builder(this);
+                  boolean register = intent != null && REGISTER.equals(intent.getAction());
+                  SharedPreferences cfg = getSharedPreferences("cfg", MODE_PRIVATE);
                   try {
-                      startForeground(1, builder.setSmallIcon(R.drawable.ic_launcher).setContentTitle("Turing bağlantısı kontrol ediliyor").build());
+                      startForeground(1, notification("login", "Turing işlemleri", NotificationManager.IMPORTANCE_LOW)
+                              .setContentTitle(register ? "Turing kaydı başlatıldı" : "Turing girişi başlatıldı").build());
                   } catch (SecurityException e) {
-                      finishLogin("Konum izni gerekli. Turing Giriş ayarlarını aç.");
+                      finishJob(cfg, register, "Kesin konum iznini ve cihaz konumunu kontrol et.");
                       return START_NOT_STICKY;
                   }
                   busy = true;
-                  updateIcon("busy");
-                  SharedPreferences cfg = getSharedPreferences("cfg", MODE_PRIVATE);
+                  setState(cfg, register, "busy");
+                  Bundle reply = intent == null ? null : RemoteInput.getResultsFromIntent(intent);
+                  CharSequence typed = reply == null ? null : reply.getCharSequence(SMS);
+                  if (typed != null && !typed.toString().trim().isEmpty()) {
+                      cfg.edit().putString("sifre", typed.toString().trim()).apply();
+                      getSystemService(NotificationManager.class).cancel(2);
+                  }
+                  long start = SystemClock.elapsedRealtime();
                   new Thread(() -> {
-                      String t = cfg.getString("tckn", ""), s = cfg.getString("sifre", "");
-                      long start = SystemClock.elapsedRealtime();
-                      String result = t.isEmpty() || s.isEmpty() ? "Önce Turing Giriş ayarlarında bilgilerini kaydet."
-                              : Portal.login(this, t, s);
-                      new Handler(getMainLooper()).post(() -> finishLogin(result + " · " +
-                              (SystemClock.elapsedRealtime() - start) / 1000 + " sn"));
+                      String tckn = cfg.getString("tckn", "");
+                      String secret = cfg.getString("sifre", "");
+                      String result;
+                      try {
+                          result = register ? Signup.run(this, cfg)
+                                  : tckn.isEmpty() || secret.isEmpty() ? "TCKN ve SMS şifresini kaydet." : Portal.login(this, tckn, secret);
+                      } catch (RuntimeException e) {
+                          result = "İşlem tamamlanamadı (" + e.getClass().getSimpleName() + ")";
+                      }
+                      String message = result + " · " + (SystemClock.elapsedRealtime() - start) / 100 / 10.0 + " sn";
+                      new Handler(getMainLooper()).post(() -> finishJob(cfg, register, message));
                   }).start();
                   return START_NOT_STICKY;
               }
-              private void updateIcon(String state) {
-                  getSharedPreferences("cfg", MODE_PRIVATE).edit().putString("state", state).apply();
-                  android.appwidget.AppWidgetManager manager = android.appwidget.AppWidgetManager.getInstance(this);
-                  int[] ids = manager.getAppWidgetIds(new ComponentName(this, LoginWidget.class));
-                  new LoginWidget().onUpdate(this, manager, ids);
+
+              private Notification.Builder notification(String id, String title, int importance) {
+                  Notification.Builder builder;
+                  if (Build.VERSION.SDK_INT >= 26) {
+                      getSystemService(NotificationManager.class).createNotificationChannel(new NotificationChannel(id, title, importance));
+                      builder = new Notification.Builder(this, id);
+                  } else builder = new Notification.Builder(this);
+                  return builder.setSmallIcon(R.drawable.ic_launcher);
               }
-              private void finishLogin(String result) {
-                  getSharedPreferences("cfg", MODE_PRIVATE).edit().putString("son", result).apply();
+
+              private void offerSms() {
+                  int flags = PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= 31 ? PendingIntent.FLAG_MUTABLE : 0);
+                  RemoteInput input = new RemoteInput.Builder(SMS).setLabel("SMS şifresi").build();
+                  Notification.Action action = new Notification.Action.Builder(
+                          android.graphics.drawable.Icon.createWithResource(this, R.drawable.ic_launcher),
+                          "Şifreyi gir ve bağlan", tap(this, "com.turing.login.SMS", flags)).addRemoteInput(input).build();
+                  getSystemService(NotificationManager.class).notify(2, notification("sms", "Turing SMS girişi", NotificationManager.IMPORTANCE_HIGH)
+                          .setContentTitle("Turing kayıt isteği gönderildi").setVisibility(Notification.VISIBILITY_PRIVATE)
+                          .setContentText("SMS geldiğinde şifreyi gir. Giriş hemen başlar.").addAction(action).build());
+              }
+
+              private void setState(SharedPreferences cfg, boolean register, String state) {
+                  cfg.edit().putString(register ? "register_state" : "state", state).apply();
+                  android.appwidget.AppWidgetManager manager = android.appwidget.AppWidgetManager.getInstance(this);
+                  if (register) new RegisterWidget().onUpdate(this, manager, manager.getAppWidgetIds(new ComponentName(this, RegisterWidget.class)));
+                  else new LoginWidget().onUpdate(this, manager, manager.getAppWidgetIds(new ComponentName(this, LoginWidget.class)));
+              }
+
+              private void finishJob(SharedPreferences cfg, boolean register, String result) {
+                  cfg.edit().putString("son", result).apply();
                   Toast.makeText(this, result, Toast.LENGTH_LONG).show();
-                  updateIcon(result.startsWith("Giriş yapıldı") || result.startsWith("Wi-Fi internete bağlı") ? "ok" : "error");
+                  boolean sent = result.startsWith(Signup.SENT);
+                  boolean ok = sent || result.startsWith("Giriş yapıldı") || result.startsWith("Wi-Fi internete bağlı");
+                  setState(cfg, register, ok ? "ok" : "error");
+                  if (sent) offerSms();
+                  busy = false;
                   stopForeground(true);
                   stopSelf();
               }
@@ -849,6 +945,127 @@ jobs:
               <path android:fillColor="#B8492F" android:strokeColor="#FFFFFF" android:strokeWidth="1.4" android:pathData="M35,25a10,10 0,1 0,0 20a10,10 0,1 0,0 -20"/>
               <path android:fillColor="@android:color/transparent" android:strokeColor="#FFFFFF" android:strokeLineCap="round" android:strokeLineJoin="round" android:strokeWidth="2.4" android:pathData="M35,30v5 M35,38v0.1"/>
           </vector>
+          EOF
+
+          cat > app/src/main/java/com/turing/login/Signup.java <<'EOF'
+          package com.turing.login;
+          import android.content.Context;
+          import android.content.SharedPreferences;
+          import android.net.Network;
+          import java.io.IOException;
+          import java.net.CookieManager;
+          import java.net.URL;
+          import java.util.Locale;
+          import org.jsoup.Jsoup;
+          import org.jsoup.nodes.Element;
+          import org.jsoup.nodes.Document;
+
+          final class Signup {
+              static final String AUTH = "http://172.34.0.1:1000/fgtauth?";
+              static final String HOST = "192.168.1.20";
+              static final String SENT = "Kayıt isteği gönderildi. Gelen SMS şifresini gir.";
+              private final Network wifi;
+              private final CookieManager cookies = new CookieManager();
+
+              private Signup(Network wifi) { this.wifi = wifi; }
+
+              private static boolean portal(URL url) {
+                  return "http".equals(url.getProtocol()) && HOST.equals(url.getHost()) && url.getUserInfo() == null
+                          && (url.getPort() == -1 || url.getPort() == 80)
+                          && url.getPath().matches("/login(?:/.*|_link_[A-Za-z0-9]+)?");
+              }
+
+              private Document load(URL url) throws IOException {
+                  for (int hop = 0; hop < 4; hop++) {
+                      if (!portal(url)) throw new IOException("Portal address");
+                      Portal.Response response = Portal.request(wifi, url.toString(), null, cookies, null);
+                      if (response.status >= 300 && response.status < 400 && response.location != null) {
+                          url = new URL(url, response.location);
+                      } else {
+                          if (response.status != 200) throw new IOException("Portal HTTP");
+                          return Jsoup.parse(response.body, url.toString());
+                      }
+                  }
+                  throw new IOException("Portal redirects");
+              }
+
+              static String run(Context context, SharedPreferences cfg) {
+                  if (!cfg.getBoolean("auto_register", false)) return "Otomatik kayıt için uygulamada KVKK ve kayıt onayını ver.";
+                  String identity = cfg.getString("tckn", "");
+                  String first = cfg.getString("firstname", ""), last = cfg.getString("lastname", "");
+                  String mobile = cfg.getString("mobile", "").replaceAll("[^0-9]", "");
+                  if (mobile.length() == 12 && mobile.startsWith("90")) mobile = mobile.substring(2);
+                  if (mobile.length() == 11 && mobile.startsWith("0")) mobile = mobile.substring(1);
+                  if (!identity.matches("[0-9]{11}") || first.isEmpty() || last.isEmpty() || !mobile.matches("[0-9]{10}")) {
+                      return "Kayıt için TCKN, ad, soyad ve 10 haneli cep numaranı kaydet.";
+                  }
+                  String stage = "Wi-Fi bağlantısı";
+                  boolean submitting = false;
+                  try {
+                      Network wifi = Portal.awaitWifi(context);
+                      if (wifi == null || !Portal.onTuring(context)) return "Turing Wi-Fi ağı doğrulanamadı.";
+                      String magic = Portal.findPortalMagic(wifi);
+                      if (magic == null) return "Kayıt portalı bulunamadı. Oturum açık olabilir.";
+                      Signup flow = new Signup(wifi);
+                      stage = "Kayıt sayfası";
+                      Portal.Response gateway = Portal.request(wifi, AUTH + magic, null, flow.cookies, null);
+                      String next = gateway.location;
+                      if (next == null) {
+                          java.util.regex.Matcher redirect = java.util.regex.Pattern.compile(
+                                  "(?:window\\.)?location(?:\\.href)?\\s*=\\s*[\"'](http://192\\.168\\.1\\.20/[^\"']+)[\"']").matcher(gateway.body);
+                          if (redirect.find()) next = redirect.group(1);
+                      }
+                      if (next == null) return "Ağ geçidi kayıt sayfasına yönlendirmedi.";
+                      Document landing = flow.load(new URL(new URL(AUTH), next));
+                      Element option = landing.select("#regselect option[value]").stream()
+                              .filter(o -> o.text().trim().equalsIgnoreCase("TCKN")).findFirst().orElse(null);
+                      if (option == null) return "Portalın TCKN seçeneği bulunamadı.";
+                      Document page = flow.load(new URL(new URL(landing.location()), option.attr("value")));
+                      Element form = page.selectFirst("form#signupForm[method=post]");
+                      if (form == null || form.selectFirst("input[name=token][value]:not([value=''])") == null
+                              || form.selectFirst("input[name=agree][type=checkbox]") == null) {
+                          return "Güncel kayıt formu veya onay kutusu bulunamadı.";
+                      }
+                      URL action = new URL(new URL(page.location()), form.attr("action"));
+                      if (!HOST.equals(action.getHost()) || !"http".equals(action.getProtocol()) || action.getUserInfo() != null
+                              || (action.getPort() != -1 && action.getPort() != 80)
+                              || !"/login_link_process".equals(action.getPath()) || action.getQuery() != null) {
+                          return "Kayıt formunun gönderim adresi değişmiş.";
+                      }
+
+                      java.util.Map<String,String> fields = new java.util.LinkedHashMap<>();
+                      for (Element input : form.select("input[type=hidden][name]:not([disabled])")) fields.put(input.attr("name"), input.val());
+                      Element register = form.selectFirst("input[type=submit][name=register]:not([disabled])");
+                      Element country = form.selectFirst("select[name=countries] option[selected][value]");
+                      if (register == null || country == null) return "Gönderim düğmesi veya ülke kodu bulunamadı.";
+                      fields.put("register", register.val());
+                      fields.put("agree", "on");
+                      fields.put("countries", country.val());
+                      fields.put("username", identity);
+                      fields.put("firstname", first);
+                      fields.put("lastname", last);
+                      fields.put("mobile", mobile);
+                      String year = cfg.getString("dogumyili", "");
+                      if (!year.isEmpty()) fields.put("dogumyili", year);
+                      StringBuilder body = new StringBuilder();
+                      for (java.util.Map.Entry<String,String> field : fields.entrySet()) {
+                          if (body.length() != 0) body.append('&');
+                          body.append(Portal.encode(field.getKey())).append('=').append(Portal.encode(field.getValue()));
+                      }
+                      if (!wifi.equals(Portal.findWifi(context)) || !Portal.onTuring(context)) return "Kayıt sırasında Wi-Fi değişti.";
+                      submitting = true;
+                      Portal.Response response = Portal.request(wifi, action.toString(), body.toString(), flow.cookies, page.location());
+                      if (response.status >= 400) return "Portal kayıt isteğine HTTP " + response.status + " döndürdü.";
+                      if (response.body.toLowerCase(Locale.ROOT).contains("id=\"signupform\"")) return "Portal kayıt formunu yeniden gösterdi. Bilgilerini kontrol et.";
+                      return SENT;
+                  } catch (InterruptedException e) {
+                      Thread.currentThread().interrupt();
+                      return "Kayıt kesildi.";
+                  } catch (IOException | IllegalArgumentException | SecurityException e) {
+                      return submitting ? "Kayıt sonucu belirsiz. Tekrar denemeden önce SMS’i kontrol et." : stage + " açılamadı.";
+                  }
+              }
+          }
           EOF
 
       - uses: gradle/actions/setup-gradle@v4
