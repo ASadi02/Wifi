@@ -71,8 +71,8 @@ jobs:
                   applicationId 'com.turing.login'
                   minSdk 24
                   targetSdk 34
-                  versionCode 4
-                  versionName '4.0'
+                  versionCode 5
+                  versionName '5.0'
               }
               compileOptions {
                   sourceCompatibility JavaVersion.VERSION_17
@@ -151,6 +151,7 @@ jobs:
           import android.net.ConnectivityManager;
           import android.net.Network;
           import android.net.NetworkCapabilities;
+          import android.net.NetworkRequest;
           import android.net.wifi.WifiInfo;
           import android.net.wifi.WifiManager;
           import java.io.ByteArrayOutputStream;
@@ -181,14 +182,42 @@ jobs:
               }
 
               @SuppressWarnings("deprecation")
-              static boolean onTuring(Context context) {
-                  WifiManager manager = context.getSystemService(WifiManager.class);
-                  WifiInfo info = manager.getConnectionInfo();
-                  return info != null && "\"Turing\"".equals(info.getSSID());
+              private static final java.util.Map<Network, String> observedSsids = new java.util.concurrent.ConcurrentHashMap<>();
+              private static boolean watchingWifi;
+
+              static synchronized void watchWifi(Context context) {
+                  if (watchingWifi || !hasSsidPermission(context) || android.os.Build.VERSION.SDK_INT < 31) return;
+                  ConnectivityManager manager = context.getSystemService(ConnectivityManager.class);
+                  NetworkRequest request = new NetworkRequest.Builder()
+                          .addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build();
+                  manager.registerNetworkCallback(request,
+                          new ConnectivityManager.NetworkCallback(ConnectivityManager.NetworkCallback.FLAG_INCLUDE_LOCATION_INFO) {
+                      @Override public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
+                          rememberWifi(network, caps);
+                      }
+                      @Override public void onLost(Network network) { observedSsids.remove(network); }
+                  });
+                  watchingWifi = true;
               }
+
+              static void rememberWifi(Network network, NetworkCapabilities caps) {
+                  String ssid = ssidFrom(caps);
+                  if (ssid == null) observedSsids.remove(network);
+                  else observedSsids.put(network, ssid);
+              }
+
+              private static String ssidFrom(NetworkCapabilities caps) {
+                  if (android.os.Build.VERSION.SDK_INT < 29 || !(caps.getTransportInfo() instanceof WifiInfo)) return null;
+                  String ssid = ((WifiInfo) caps.getTransportInfo()).getSSID();
+                  return ssid == null || "<unknown ssid>".equals(ssid) ? null : ssid;
+              }
+
+              static boolean onTuring(Context context) { return findWifi(context) != null; }
 
               @SuppressWarnings("deprecation")
               static Network findWifi(Context context) {
+                  if (!hasSsidPermission(context)) return null;
+                  watchWifi(context);
                   ConnectivityManager manager = context.getSystemService(ConnectivityManager.class);
                   Network candidate = null;
                   int count = 0;
@@ -196,18 +225,18 @@ jobs:
                       NetworkCapabilities caps = manager.getNetworkCapabilities(network);
                       if (caps == null || !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
                               || !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) continue;
-                      candidate = network;
+                      String ssid = ssidFrom(caps);
+                      if (ssid == null) ssid = observedSsids.get(network);
+                      if ("\"Turing\"".equals(ssid)) return network;
+                      if (ssid == null) candidate = network;
                       count++;
-                      if (android.os.Build.VERSION.SDK_INT >= 29 && caps.getTransportInfo() instanceof WifiInfo) {
-                          WifiInfo info = (WifiInfo) caps.getTransportInfo();
-                          if ("\"Turing\"".equals(info.getSSID())) return network;
-                      }
                   }
-                  return count == 1 ? candidate : null;
+                  if (count != 1 || candidate == null) return null;
+                  WifiInfo info = context.getApplicationContext().getSystemService(WifiManager.class).getConnectionInfo();
+                  return info != null && "\"Turing\"".equals(info.getSSID()) ? candidate : null;
               }
 
               static Network readyWifi(Context context) {
-                  if (!hasSsidPermission(context) || !onTuring(context)) return null;
                   Network wifi = findWifi(context);
                   if (wifi == null) return null;
                   android.net.LinkProperties links = context.getSystemService(ConnectivityManager.class).getLinkProperties(wifi);
@@ -351,7 +380,7 @@ jobs:
                       if (preparation.status < 200 || preparation.status >= 400) {
                           return "Turing portalı yanıt vermedi (HTTP " + preparation.status + ")";
                       }
-                      if (!wifi.equals(findWifi(context)) || !onTuring(context)) {
+                      if (!wifi.equals(findWifi(context))) {
                           return "Giriş sırasında Wi-Fi bağlantısı değişti";
                       }
                       stage = "Portal giriş isteği";
@@ -474,32 +503,10 @@ jobs:
                   }, 1));
                   root.addView(permission);
                   Button network = new Button(this);
-                  network.setText("Turing ağını otomatik bağlantı için kaydet");
-                  network.setOnClickListener(v -> {
-                      if (android.os.Build.VERSION.SDK_INT >= 30) {
-                          android.net.wifi.WifiNetworkSuggestion open = new android.net.wifi.WifiNetworkSuggestion.Builder()
-                              .setSsid("Turing").build();
-                          android.content.Intent add = new android.content.Intent(android.provider.Settings.ACTION_WIFI_ADD_NETWORKS);
-                          add.putParcelableArrayListExtra(android.provider.Settings.EXTRA_WIFI_NETWORK_LIST,
-                              new java.util.ArrayList<>(java.util.Collections.singletonList(open)));
-                          try {
-                              startActivity(add);
-                              return;
-                          } catch (android.content.ActivityNotFoundException ignored) {}
-                      }
-                      if (android.os.Build.VERSION.SDK_INT == 29) {
-                          android.net.wifi.WifiNetworkSuggestion suggestion = new android.net.wifi.WifiNetworkSuggestion.Builder().setSsid("Turing").build();
-                          int result = getApplicationContext().getSystemService(android.net.wifi.WifiManager.class)
-                                  .addNetworkSuggestions(java.util.Collections.singletonList(suggestion));
-                          durum.setText(result == 0 ? "Turing ağ önerisi Android’e gönderildi." : "Wi-Fi ayarlarından Turing ağını seç.");
-                      }
-                      startActivity(new android.content.Intent(android.provider.Settings.ACTION_WIFI_SETTINGS));
-                  });
+                  network.setText("Wi-Fi ayarlarında Turing ağını kaydet");
+                  network.setOnClickListener(v ->
+                          startActivity(new android.content.Intent(android.provider.Settings.ACTION_WIFI_SETTINGS)));
                   root.addView(network);
-                  Button choose = new Button(this);
-                  choose.setText("Wi-Fi ağını seç");
-                  choose.setOnClickListener(v -> startActivity(new android.content.Intent(android.provider.Settings.ACTION_WIFI_SETTINGS)));
-                  root.addView(choose);
                   String[] keys = {"firstname", "lastname", "dogumyili", "countries", "mobile"};
                   String[] hints = {"Ad", "Soyad", "Doğum yılı", "Ülke telefon kodu (örn. +90)", "Cep telefonu"};
                   EditText[] fields = new EditText[keys.length];
@@ -1077,7 +1084,7 @@ jobs:
                           if (body.length() != 0) body.append('&');
                           body.append(Portal.encode(field.getKey())).append('=').append(Portal.encode(field.getValue()));
                       }
-                      if (!wifi.equals(Portal.findWifi(context)) || !Portal.onTuring(context)) return "Kayıt sırasında Wi-Fi değişti.";
+                      if (!wifi.equals(Portal.findWifi(context))) return "Kayıt sırasında Wi-Fi değişti.";
                       submitting = true;
                       Portal.Response response = Portal.request(wifi, action.toString(), body.toString(), flow.cookies, page.location());
                       if (response.status >= 400) return "Portal kayıt isteğine HTTP " + response.status + " döndürdü.";
@@ -1129,14 +1136,29 @@ jobs:
                   if (!dispatch()) end("Turing bağlantısı kurulmadı. Wi-Fi ayarından ağı seç.");
               };
 
-              private final ConnectivityManager.NetworkCallback listener = new ConnectivityManager.NetworkCallback() {
-                  @Override public void onCapabilitiesChanged(Network n, NetworkCapabilities caps) {
-                      handler.post(() -> dispatch());
+              private ConnectivityManager.NetworkCallback listener;
+
+              private void networkChanged(Network network, NetworkCapabilities caps) {
+                  if (android.os.Build.VERSION.SDK_INT >= 31) Portal.rememberWifi(network, caps);
+                  handler.post(() -> dispatch());
+              }
+
+              private ConnectivityManager.NetworkCallback callback() {
+                  if (Build.VERSION.SDK_INT >= 31) {
+                      return new ConnectivityManager.NetworkCallback(ConnectivityManager.NetworkCallback.FLAG_INCLUDE_LOCATION_INFO) {
+                          @Override public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) { networkChanged(network, caps); }
+                          @Override public void onLinkPropertiesChanged(Network network, LinkProperties links) { handler.post(() -> dispatch()); }
+                      };
                   }
-                  @Override public void onLinkPropertiesChanged(Network n, LinkProperties links) {
-                      handler.post(() -> dispatch());
-                  }
-              };
+                  return new ConnectivityManager.NetworkCallback() {
+                      @Override public void onCapabilitiesChanged(Network n, NetworkCapabilities caps) {
+                          handler.post(() -> dispatch());
+                      }
+                      @Override public void onLinkPropertiesChanged(Network n, LinkProperties links) {
+                          handler.post(() -> dispatch());
+                      }
+                  };
+              }
 
               @Override protected void onCreate(Bundle state) {
                   super.onCreate(state);
@@ -1164,7 +1186,10 @@ jobs:
                       end("Turing Wi-Fi adını okumak için cihazın Konum ayarını aç.");
                       return;
                   }
-                  if (!listening) listenAndJoin();
+                  if (!listening) {
+                      ensureListener();
+                      handler.postDelayed(() -> { if (!dispatch() && !started) listenAndJoin(); }, 350);
+                  }
               }
 
               @Override protected void onPause() {
@@ -1182,9 +1207,10 @@ jobs:
 
               private void listenAndJoin() {
                   ensureListener();
-                  if (Build.VERSION.SDK_INT >= 30 && !getPreferences(MODE_PRIVATE).getBoolean("turing_added", false)) {
+                  WifiNetworkSuggestion suggestion = buildSuggestion();
+                  if (suggestion != null && !getPreferences(MODE_PRIVATE).getBoolean("turing_added", false)) {
                       ArrayList<WifiNetworkSuggestion> networks = new ArrayList<>();
-                      networks.add(new WifiNetworkSuggestion.Builder().setSsid("Turing").build());
+                      networks.add(suggestion);
                       Intent add = new Intent(Settings.ACTION_WIFI_ADD_NETWORKS)
                               .putParcelableArrayListExtra(Settings.EXTRA_WIFI_NETWORK_LIST, networks);
                       if (launch(add, ADD)) return;
@@ -1194,10 +1220,29 @@ jobs:
                   } else openPicker();
               }
 
+              private WifiNetworkSuggestion buildSuggestion() {
+                  if (Build.VERSION.SDK_INT < 30) return null;
+                  WifiManager manager = getApplicationContext().getSystemService(WifiManager.class);
+                  boolean open = false, owe = false;
+                  for (android.net.wifi.ScanResult scan : manager.getScanResults()) {
+                      if (!"Turing".equals(scan.SSID)) continue;
+                      String security = scan.capabilities;
+                      if (security.contains("PSK") || security.contains("SAE") || security.contains("EAP")
+                              || security.contains("WEP") || security.contains("WAPI") || security.contains("DPP")) return null;
+                      if (security.contains("OWE")) owe = true;
+                      else if ("[ESS]".equals(security)) open = true;
+                  }
+                  if (owe && !manager.isEnhancedOpenSupported()) owe = false;
+                  if (!owe && !open) return null;
+                  return new WifiNetworkSuggestion.Builder().setSsid("Turing").setIsEnhancedOpen(owe).build();
+              }
+
               private void ensureListener() {
+                  Portal.watchWifi(this);
                   if (listening) return;
                   NetworkRequest wifi = new NetworkRequest.Builder()
                           .addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build();
+                  listener = callback();
                   connectivity.registerNetworkCallback(wifi, listener);
                   listening = true;
               }
