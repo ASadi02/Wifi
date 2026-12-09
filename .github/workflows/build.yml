@@ -71,8 +71,8 @@ jobs:
                   applicationId 'com.turing.login'
                   minSdk 24
                   targetSdk 34
-                  versionCode 3
-                  versionName '3.0'
+                  versionCode 4
+                  versionName '4.0'
               }
               compileOptions {
                   sourceCompatibility JavaVersion.VERSION_17
@@ -108,6 +108,9 @@ jobs:
                       </intent-filter>
                   </activity>
                   <activity android:name=".RegisterActivity" android:launchMode="singleTop" android:exported="false" />
+                  <activity android:name=".JoinActivity" android:exported="false"
+                      android:excludeFromRecents="true" android:launchMode="singleTop"
+                      android:theme="@android:style/Theme.Translucent.NoTitleBar" />
                   <service android:name=".LoginService" android:exported="false" android:foregroundServiceType="location" />
                   <receiver android:name=".RegisterWidget" android:label="Turing Kayıt" android:icon="@drawable/register_icon" android:exported="false">
                       <intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE" /></intent-filter>
@@ -117,6 +120,7 @@ jobs:
                       <intent-filter>
                           <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
                       </intent-filter>
+                      <intent-filter><action android:name="android.intent.action.MY_PACKAGE_REPLACED" /></intent-filter>
                       <meta-data
                           android:name="android.appwidget.provider"
                           android:resource="@xml/widget_info" />
@@ -202,14 +206,26 @@ jobs:
                   return count == 1 ? candidate : null;
               }
 
+              static Network readyWifi(Context context) {
+                  if (!hasSsidPermission(context) || !onTuring(context)) return null;
+                  Network wifi = findWifi(context);
+                  if (wifi == null) return null;
+                  android.net.LinkProperties links = context.getSystemService(ConnectivityManager.class).getLinkProperties(wifi);
+                  if (links == null) return null;
+                  for (android.net.LinkAddress link : links.getLinkAddresses()) {
+                      if (link.getAddress() instanceof java.net.Inet4Address) return wifi;
+                  }
+                  return null;
+              }
+
               static Network awaitWifi(Context context) throws InterruptedException {
                   for (int i = 0; i < 12; i++) {
-                      Network wifi = findWifi(context);
-                      if (wifi != null && onTuring(context)) return wifi;
+                      Network wifi = readyWifi(context);
+                      if (wifi != null) return wifi;
                       if (!hasSsidPermission(context)) return null;
                       Thread.sleep(350);
                   }
-                  return findWifi(context);
+                  return readyWifi(context);
               }
 
               static String encode(String value) throws IOException {
@@ -543,10 +559,19 @@ jobs:
           import android.widget.RemoteViews;
 
           public class LoginWidget extends AppWidgetProvider {
+              @Override public void onReceive(Context ctx, Intent intent) {
+                  super.onReceive(ctx, intent);
+                  if (!Intent.ACTION_MY_PACKAGE_REPLACED.equals(intent.getAction())) return;
+                  AppWidgetManager manager = AppWidgetManager.getInstance(ctx);
+                  onUpdate(ctx, manager, manager.getAppWidgetIds(new ComponentName(ctx, LoginWidget.class)));
+                  new RegisterWidget().onUpdate(ctx, manager, manager.getAppWidgetIds(new ComponentName(ctx, RegisterWidget.class)));
+              }
               public void onUpdate(Context ctx, AppWidgetManager manager, int[] ids) {
                   boolean register = this instanceof RegisterWidget;
                   int flags = PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE;
-                  PendingIntent tap = LoginService.tap(ctx, register ? LoginService.REGISTER : LoginService.LOGIN, flags);
+                  Intent open = new Intent(ctx, JoinActivity.class)
+                          .setAction(register ? LoginService.REGISTER : LoginService.LOGIN);
+                  PendingIntent tap = PendingIntent.getActivity(ctx, 0, open, flags);
                   RemoteViews views = new RemoteViews(ctx.getPackageName(), register ? R.layout.register_widget : R.layout.widget);
                   if (!register) {
                       String state = ctx.getSharedPreferences("cfg", Context.MODE_PRIVATE).getString("state", "");
@@ -1064,6 +1089,193 @@ jobs:
                   } catch (IOException | IllegalArgumentException | SecurityException e) {
                       return submitting ? "Kayıt sonucu belirsiz. Tekrar denemeden önce SMS’i kontrol et." : stage + " açılamadı.";
                   }
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/turing/login/JoinActivity.java <<'EOF'
+          package com.turing.login;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.content.ActivityNotFoundException;
+          import android.content.Intent;
+          import android.net.ConnectivityManager;
+          import android.net.LinkProperties;
+          import android.net.Network;
+          import android.net.NetworkCapabilities;
+          import android.net.NetworkRequest;
+          import android.net.wifi.WifiConfiguration;
+          import android.net.wifi.WifiManager;
+          import android.net.wifi.WifiNetworkSuggestion;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.provider.Settings;
+          import android.widget.Toast;
+          import java.util.ArrayList;
+
+          public class JoinActivity extends Activity {
+              private static final int ADD = 10, PICK = 11, LOCATION = 12;
+              private final Handler handler = new Handler(Looper.getMainLooper());
+              private ConnectivityManager connectivity;
+              private boolean listening, resumed, started;
+              private int pending;
+              private final Runnable afterAdd = () -> {
+                  if (!dispatch()) openPicker();
+              };
+              private final Runnable afterPicker = () -> {
+                  if (!dispatch()) end("Turing bağlantısı kurulmadı. Wi-Fi ayarından ağı seç.");
+              };
+
+              private final ConnectivityManager.NetworkCallback listener = new ConnectivityManager.NetworkCallback() {
+                  @Override public void onCapabilitiesChanged(Network n, NetworkCapabilities caps) {
+                      handler.post(() -> dispatch());
+                  }
+                  @Override public void onLinkPropertiesChanged(Network n, LinkProperties links) {
+                      handler.post(() -> dispatch());
+                  }
+              };
+
+              @Override protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  setFinishOnTouchOutside(false);
+                  connectivity = getSystemService(ConnectivityManager.class);
+                  if (state != null) pending = state.getInt("pending");
+              }
+
+              @Override protected void onSaveInstanceState(Bundle state) {
+                  super.onSaveInstanceState(state);
+                  state.putInt("pending", pending);
+              }
+
+              @Override protected void onResume() {
+                  super.onResume();
+                  resumed = true;
+                  if (dispatch() || started || pending != 0) return;
+                  if (!Portal.hasSsidPermission(this)) {
+                      pending = LOCATION;
+                      requestPermissions(new String[] { Manifest.permission.ACCESS_FINE_LOCATION,
+                              Manifest.permission.ACCESS_COARSE_LOCATION }, LOCATION);
+                      return;
+                  }
+                  if (Build.VERSION.SDK_INT >= 28 && !getSystemService(android.location.LocationManager.class).isLocationEnabled()) {
+                      end("Turing Wi-Fi adını okumak için cihazın Konum ayarını aç.");
+                      return;
+                  }
+                  if (!listening) listenAndJoin();
+              }
+
+              @Override protected void onPause() {
+                  resumed = false;
+                  super.onPause();
+              }
+
+              @Override public void onRequestPermissionsResult(int code, String[] names, int[] results) {
+                  super.onRequestPermissionsResult(code, names, results);
+                  if (code != LOCATION) return;
+                  pending = 0;
+                  if (!Portal.hasSsidPermission(this)) end("Turing ağ adını okumak için kesin konum izni gerekiyor.");
+                  else if (resumed && !dispatch()) listenAndJoin();
+              }
+
+              private void listenAndJoin() {
+                  ensureListener();
+                  if (Build.VERSION.SDK_INT >= 30 && !getPreferences(MODE_PRIVATE).getBoolean("turing_added", false)) {
+                      ArrayList<WifiNetworkSuggestion> networks = new ArrayList<>();
+                      networks.add(new WifiNetworkSuggestion.Builder().setSsid("Turing").build());
+                      Intent add = new Intent(Settings.ACTION_WIFI_ADD_NETWORKS)
+                              .putParcelableArrayListExtra(Settings.EXTRA_WIFI_NETWORK_LIST, networks);
+                      if (launch(add, ADD)) return;
+                  }
+                  if (Build.VERSION.SDK_INT < 29 && connectLegacy()) {
+                      handler.postDelayed(afterAdd, 4000);
+                  } else openPicker();
+              }
+
+              private void ensureListener() {
+                  if (listening) return;
+                  NetworkRequest wifi = new NetworkRequest.Builder()
+                          .addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build();
+                  connectivity.registerNetworkCallback(wifi, listener);
+                  listening = true;
+              }
+
+              @SuppressWarnings("deprecation")
+              private boolean connectLegacy() {
+                  WifiManager manager = getApplicationContext().getSystemService(WifiManager.class);
+                  if (!manager.isWifiEnabled()) return false;
+                  try {
+                      java.util.List<WifiConfiguration> saved = manager.getConfiguredNetworks();
+                      if (saved == null) return false;
+                      for (WifiConfiguration config : saved) {
+                          if ("\"Turing\"".equals(config.SSID)) return manager.enableNetwork(config.networkId, true);
+                      }
+                  } catch (SecurityException ignored) {
+                      // Use Android's Wi-Fi selector if the saved network is inaccessible.
+                  }
+                  return false;
+              }
+
+              private void openPicker() {
+                  if (started || isFinishing()) return;
+                  if (Build.VERSION.SDK_INT >= 29 && launch(new Intent(Settings.Panel.ACTION_WIFI), PICK)) return;
+                  if (!launch(new Intent(Settings.ACTION_WIFI_SETTINGS), PICK)) end("Android Wi-Fi ayarları açılamadı.");
+              }
+
+              private boolean launch(Intent intent, int code) {
+                  try {
+                      pending = code;
+                      startActivityForResult(intent, code);
+                      return true;
+                  } catch (ActivityNotFoundException e) {
+                      pending = 0;
+                      return false;
+                  }
+              }
+
+              @Override protected void onActivityResult(int code, int result, Intent data) {
+                  super.onActivityResult(code, result, data);
+                  pending = 0;
+                  if (started || isFinishing()) return;
+                  ensureListener();
+                  if (code == ADD) {
+                      if (result == RESULT_OK) {
+                          getPreferences(MODE_PRIVATE).edit().putBoolean("turing_added", true).apply();
+                          handler.postDelayed(afterAdd, 4500);
+                      } else {
+                          end("Turing ekleme onayı verilmedi.");
+                      }
+                  } else if (code == PICK) {
+                      handler.postDelayed(afterPicker, 3500);
+                  }
+              }
+
+              private boolean dispatch() {
+                  if (started || isFinishing() || !resumed || Portal.readyWifi(this) == null) return false;
+                  started = true;
+                  Intent work = new Intent(this, LoginService.class).setAction(getIntent().getAction());
+                  try {
+                      if (Build.VERSION.SDK_INT >= 26) startForegroundService(work);
+                      else startService(work);
+                      finish();
+                  } catch (IllegalStateException | SecurityException e) {
+                      end("Android widget işlemini başlatamadı. Tekrar dene.");
+                  }
+                  return true;
+              }
+
+              private void end(String message) {
+                  getSharedPreferences("cfg", MODE_PRIVATE).edit().putString("son", message).apply();
+                  Toast.makeText(this, message, Toast.LENGTH_LONG).show();
+                  finish();
+              }
+
+              @Override protected void onDestroy() {
+                  handler.removeCallbacksAndMessages(null);
+                  if (listening) connectivity.unregisterNetworkCallback(listener);
+                  super.onDestroy();
               }
           }
           EOF
