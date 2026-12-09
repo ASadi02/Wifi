@@ -1243,7 +1243,13 @@ jobs:
                   if (code == ADD) {
                       if (result == RESULT_OK) {
                           getPreferences(MODE_PRIVATE).edit().putBoolean("turing_added", true).apply();
-                          handler.postDelayed(afterAdd, 4500);
+                          ArrayList<Integer> results = data == null ? null
+                                  : data.getIntegerArrayListExtra(Settings.EXTRA_WIFI_NETWORK_RESULT_LIST);
+                          if (results != null && !results.contains(Settings.ADD_WIFI_RESULT_SUCCESS)) {
+                              if (resumed) {
+                                  if (!dispatch()) openPicker();
+                              } else handler.postDelayed(afterAdd, 350);
+                          } else handler.postDelayed(afterAdd, 4500);
                       } else {
                           end("Turing ekleme onayı verilmedi.");
                       }
