@@ -72,8 +72,19 @@ jobs:
                   applicationId 'com.turing.login'
                   minSdk 24
                   targetSdk 34
-                  versionCode 6
-                  versionName '6.0'
+                  versionCode((System.getenv('GITHUB_RUN_NUMBER') ?: '11').toInteger())
+                  versionName((System.getenv('GITHUB_RUN_NUMBER') ?: '11') + '.0')
+              }
+              def stableKey = rootProject.file('signing.jks')
+              if (stableKey.exists()) {
+                  signingConfigs {
+                      debug {
+                          storeFile stableKey
+                          storePassword 'android'
+                          keyAlias 'turing'
+                          keyPassword 'android'
+                      }
+                  }
               }
               compileOptions {
                   sourceCompatibility JavaVersion.VERSION_17
@@ -95,14 +106,20 @@ jobs:
               <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
               <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
-              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+              <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+              <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+              <uses-permission android:name="android.permission.WAKE_LOCK" />
+              <uses-permission android:name="android.permission.RECEIVE_SMS" />
+              <uses-feature android:name="android.hardware.telephony" android:required="false" />
               <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
               <application
                   android:label="Turing Giriş"
                   android:icon="@drawable/brand"
+                  android:theme="@style/App"
                   android:networkSecurityConfig="@xml/network_security_config"
                   android:allowBackup="false">
-                  <activity android:theme="@android:style/Theme.Material.Light.NoActionBar" android:name=".MainActivity" android:exported="true">
+                  <activity android:name=".MainActivity" android:exported="true">
                       <intent-filter>
                           <action android:name="android.intent.action.MAIN" />
                           <category android:name="android.intent.category.LAUNCHER" />
@@ -112,8 +129,8 @@ jobs:
                   <activity android:name=".JoinActivity" android:exported="false"
                       android:excludeFromRecents="true" android:launchMode="singleTop"
                       android:theme="@android:style/Theme.Translucent.NoTitleBar" />
-                  <service android:name=".MonitorService" android:exported="false" android:stopWithTask="false" android:foregroundServiceType="location" />
-                  <service android:name=".LoginService" android:exported="false" android:foregroundServiceType="location" />
+                  <service android:name=".MonitorService" android:exported="false" android:stopWithTask="false" android:foregroundServiceType="connectedDevice" />
+                  <service android:name=".LoginService" android:exported="false" android:foregroundServiceType="connectedDevice" />
                   <receiver android:name=".RegisterWidget" android:label="Turing Kayıt" android:icon="@drawable/register_icon" android:exported="false">
                       <intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE" /></intent-filter>
                       <meta-data android:name="android.appwidget.provider" android:resource="@xml/register_info" />
@@ -122,7 +139,7 @@ jobs:
                       <intent-filter>
                           <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
                       </intent-filter>
-                      <intent-filter><action android:name="android.intent.action.MY_PACKAGE_REPLACED" /></intent-filter>
+                      <intent-filter><action android:name="android.intent.action.MY_PACKAGE_REPLACED" /><action android:name="android.intent.action.BOOT_COMPLETED" /></intent-filter>
                       <meta-data
                           android:name="android.appwidget.provider"
                           android:resource="@xml/widget_info" />
@@ -138,6 +155,7 @@ jobs:
               <domain-config cleartextTrafficPermitted="true">
                   <domain>192.168.1.20</domain>
                   <domain>neverssl.com</domain>
+                  <domain>connectivitycheck.gstatic.com</domain>
                   <domain>1.1.1.1</domain>
                   <domain>172.34.0.1</domain>
               </domain-config>
@@ -149,114 +167,232 @@ jobs:
 
           import android.Manifest;
           import android.content.Context;
+          import android.content.SharedPreferences;
           import android.content.pm.PackageManager;
           import android.net.ConnectivityManager;
+          import android.net.LinkAddress;
+          import android.net.LinkProperties;
           import android.net.Network;
           import android.net.NetworkCapabilities;
           import android.net.NetworkRequest;
+          import android.net.RouteInfo;
           import android.net.wifi.WifiInfo;
           import android.net.wifi.WifiManager;
+          import android.os.Build;
           import java.io.ByteArrayOutputStream;
           import java.io.IOException;
           import java.io.InputStream;
           import java.io.OutputStream;
           import java.net.HttpURLConnection;
+          import java.net.Inet4Address;
+          import java.net.InetAddress;
           import java.net.Proxy;
           import java.net.URL;
           import java.net.URLEncoder;
           import java.nio.charset.StandardCharsets;
-          import java.util.concurrent.atomic.AtomicBoolean;
+          import java.util.ArrayList;
+          import java.util.List;
+          import java.util.Map;
+          import java.util.concurrent.Callable;
+          import java.util.concurrent.ConcurrentHashMap;
+          import java.util.concurrent.ExecutionException;
+          import java.util.concurrent.ExecutorService;
+          import java.util.concurrent.Executors;
+          import java.util.concurrent.TimeUnit;
+          import java.util.concurrent.TimeoutException;
+          import java.util.concurrent.locks.ReentrantLock;
           import java.util.regex.Matcher;
           import java.util.regex.Pattern;
 
           final class Portal {
-              private static final String[] PROBES = {"http://neverssl.com/", "http://1.1.1.1/"};
-              private static final String INTERNET_CHECK = "https://connectivitycheck.gstatic.com/generate_204";
+              static final String DONE = "Giriş yapıldı";
+              static final String ONLINE = "Wi-Fi internete bağlı";
+              static final String REJECTED = "Giriş reddedildi. SMS şifresini ve geçerlilik süresini kontrol et.";
+              private static final String ON_MOBILE = ", ama telefon hâlâ mobil veride. Akıllı Wi-Fi ayarındaki mobil veriye geçişi kapat.";
+
+              // The plain HTTP check answers both questions at once: 204 means online, a FortiGate page means captive.
+              private static final String HTTP_204 = "http://connectivitycheck.gstatic.com/generate_204";
+              private static final String HTTPS_204 = "https://connectivitycheck.gstatic.com/generate_204";
+              private static final String[] LIGHT = {HTTP_204};
+              private static final String[] ALL = {HTTP_204, "http://neverssl.com/", "http://1.1.1.1/", HTTPS_204};
               private static final String AUTH = "http://172.34.0.1:1000/";
+              private static final byte[] GATEWAY = {(byte) 172, 34, 0, 1};
               private static final Pattern PORTAL_URL = Pattern.compile(
                       Pattern.quote(AUTH + "fgtauth?") + "([0-9a-fA-F]{16})(?=[\\s\"'<>]|$)");
               private static final int BODY_LIMIT = 65536;
-              private static final AtomicBoolean LOGIN_RUNNING = new AtomicBoolean();
+              /** Shared by login and registration, so the monitor never interferes with a job the user started. */
+              static final ReentrantLock LOCK = new ReentrantLock();
+
+              private static final Map<Network, String> observedSsids = new ConcurrentHashMap<>();
+              private static boolean watchingWifi;
+
+              /** Diagnostic history. Never pass identity numbers, passwords or portal tokens here. */
+              static synchronized void log(Context context, String message) {
+                  SharedPreferences cfg = context.getSharedPreferences("cfg", Context.MODE_PRIVATE);
+                  String time = new java.text.SimpleDateFormat("dd.MM HH:mm:ss", java.util.Locale.ROOT).format(new java.util.Date());
+                  String all = cfg.getString("log", "") + time + "  " + message + "\n";
+                  if (all.length() > 9000) all = all.substring(all.indexOf('\n', all.length() - 8000) + 1);
+                  cfg.edit().putString("log", all).apply();
+              }
 
               static boolean hasSsidPermission(Context context) {
                   return context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)
                           == PackageManager.PERMISSION_GRANTED;
               }
 
-              @SuppressWarnings("deprecation")
-              private static final java.util.Map<Network, String> observedSsids = new java.util.concurrent.ConcurrentHashMap<>();
-              private static boolean watchingWifi;
-
               static synchronized void watchWifi(Context context) {
-                  if (watchingWifi || !hasSsidPermission(context) || android.os.Build.VERSION.SDK_INT < 31) return;
-                  ConnectivityManager manager = context.getSystemService(ConnectivityManager.class);
-                  NetworkRequest request = new NetworkRequest.Builder()
-                          .addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build();
-                  manager.registerNetworkCallback(request,
+                  if (watchingWifi || !hasSsidPermission(context) || Build.VERSION.SDK_INT < 31) return;
+                  context.getApplicationContext().getSystemService(ConnectivityManager.class).registerNetworkCallback(wifiRequest(),
                           new ConnectivityManager.NetworkCallback(ConnectivityManager.NetworkCallback.FLAG_INCLUDE_LOCATION_INFO) {
                       @Override public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
-                          rememberWifi(network, caps);
+                          // Android hides the name while the app is in the background; keep the one already seen.
+                          String ssid = ssidFrom(caps);
+                          if (ssid != null) observedSsids.put(network, ssid);
                       }
                       @Override public void onLost(Network network) { observedSsids.remove(network); }
                   });
                   watchingWifi = true;
               }
 
-              static void rememberWifi(Network network, NetworkCapabilities caps) {
-                  String ssid = ssidFrom(caps);
-                  if (ssid == null) observedSsids.remove(network);
-                  else observedSsids.put(network, ssid);
+              static NetworkRequest wifiRequest() {
+                  return new NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build();
+              }
+
+              /**
+               * Actively requests Wi-Fi. A registered callback only observes; a request tells Android that the
+               * network is in use, so it is not released while mobile data is the default. Run the result to release it.
+               */
+              static Runnable hold(Context context) {
+                  ConnectivityManager manager = context.getApplicationContext().getSystemService(ConnectivityManager.class);
+                  ConnectivityManager.NetworkCallback callback = new ConnectivityManager.NetworkCallback();
+                  try {
+                      manager.requestNetwork(wifiRequest(), callback);
+                  } catch (RuntimeException e) {
+                      return () -> { };
+                  }
+                  return () -> {
+                      try { manager.unregisterNetworkCallback(callback); } catch (IllegalArgumentException ignored) { }
+                  };
               }
 
               private static String ssidFrom(NetworkCapabilities caps) {
-                  if (android.os.Build.VERSION.SDK_INT < 29 || !(caps.getTransportInfo() instanceof WifiInfo)) return null;
-                  String ssid = ((WifiInfo) caps.getTransportInfo()).getSSID();
-                  return ssid == null || "<unknown ssid>".equals(ssid) ? null : ssid;
+                  if (Build.VERSION.SDK_INT < 29 || !(caps.getTransportInfo() instanceof WifiInfo)) return null;
+                  return known(((WifiInfo) caps.getTransportInfo()).getSSID());
+              }
+
+              private static String known(String ssid) {
+                  return ssid == null || ssid.isEmpty() || "<unknown ssid>".equals(ssid) || "0x".equals(ssid) ? null : ssid;
+              }
+
+              /** True when the FortiGate address is this network's gateway or lies inside its own subnet. */
+              private static boolean reachesGateway(LinkProperties links) {
+                  if (links == null) return false;
+                  for (RouteInfo route : links.getRoutes()) {
+                      InetAddress gateway = route.getGateway();
+                      if (gateway != null && java.util.Arrays.equals(gateway.getAddress(), GATEWAY)) return true;
+                  }
+                  for (LinkAddress link : links.getLinkAddresses()) {
+                      if (!(link.getAddress() instanceof Inet4Address) || link.getPrefixLength() < 16) continue;
+                      int mask = -1 << (32 - link.getPrefixLength());
+                      int own = java.nio.ByteBuffer.wrap(link.getAddress().getAddress()).getInt();
+                      if ((own & mask) == (java.nio.ByteBuffer.wrap(GATEWAY).getInt() & mask)) return true;
+                  }
+                  return false;
+              }
+
+              private static boolean hasIpv4(LinkProperties links) {
+                  if (links == null) return false;
+                  for (LinkAddress link : links.getLinkAddresses()) if (link.getAddress() instanceof Inet4Address) return true;
+                  return false;
+              }
+
+              @SuppressWarnings("deprecation")
+              private static List<Network> wifiNetworks(ConnectivityManager manager) {
+                  List<Network> found = new ArrayList<>();
+                  for (Network network : manager.getAllNetworks()) {
+                      NetworkCapabilities caps = manager.getNetworkCapabilities(network);
+                      if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                              && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) found.add(network);
+                  }
+                  return found;
+              }
+
+              @SuppressWarnings("deprecation")
+              private static String ssidOf(Context context, ConnectivityManager manager, Network network, boolean only) {
+                  NetworkCapabilities caps = manager.getNetworkCapabilities(network);
+                  String ssid = caps == null ? null : ssidFrom(caps);
+                  if (ssid == null) ssid = observedSsids.get(network);
+                  if (ssid == null && only && hasSsidPermission(context)) {
+                      WifiInfo info = context.getApplicationContext().getSystemService(WifiManager.class).getConnectionInfo();
+                      if (info != null) ssid = known(info.getSSID());
+                  }
+                  return ssid;
               }
 
               static boolean onTuring(Context context) { return findWifi(context) != null; }
 
-              @SuppressWarnings("deprecation")
+              /** The name decides when Android reveals it; otherwise the network must lead to the Turing gateway. */
               static Network findWifi(Context context) {
-                  if (!hasSsidPermission(context)) return null;
                   watchWifi(context);
                   ConnectivityManager manager = context.getSystemService(ConnectivityManager.class);
-                  Network candidate = null;
-                  int count = 0;
-                  for (Network network : manager.getAllNetworks()) {
-                      NetworkCapabilities caps = manager.getNetworkCapabilities(network);
-                      if (caps == null || !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
-                              || !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) continue;
-                      String ssid = ssidFrom(caps);
-                      if (ssid == null) ssid = observedSsids.get(network);
-                      if ("\"Turing\"".equals(ssid)) return network;
-                      if (ssid == null) candidate = network;
-                      count++;
-                  }
-                  if (count != 1 || candidate == null) return null;
-                  WifiInfo info = context.getApplicationContext().getSystemService(WifiManager.class).getConnectionInfo();
-                  return info != null && "\"Turing\"".equals(info.getSSID()) ? candidate : null;
-              }
-
-              static Network readyWifi(Context context) {
-                  Network wifi = findWifi(context);
-                  if (wifi == null) return null;
-                  android.net.LinkProperties links = context.getSystemService(ConnectivityManager.class).getLinkProperties(wifi);
-                  if (links == null) return null;
-                  for (android.net.LinkAddress link : links.getLinkAddresses()) {
-                      if (link.getAddress() instanceof java.net.Inet4Address) return wifi;
+                  List<Network> networks = wifiNetworks(manager);
+                  for (Network network : networks) {
+                      String ssid = ssidOf(context, manager, network, networks.size() == 1);
+                      if (ssid == null ? reachesGateway(manager.getLinkProperties(network)) : "\"Turing\"".equals(ssid)) return network;
                   }
                   return null;
               }
 
+              /** Connected to some other Wi-Fi network, which an app is not allowed to switch away from. */
+              static boolean onOtherWifi(Context context) {
+                  if (onTuring(context)) return false;
+                  ConnectivityManager manager = context.getSystemService(ConnectivityManager.class);
+                  for (Network network : wifiNetworks(manager)) if (hasIpv4(manager.getLinkProperties(network))) return true;
+                  return false;
+              }
+
+              static Network readyWifi(Context context) {
+                  Network wifi = findWifi(context);
+                  return wifi != null && hasIpv4(context.getSystemService(ConnectivityManager.class).getLinkProperties(wifi)) ? wifi : null;
+              }
+
               static Network awaitWifi(Context context) throws InterruptedException {
-                  for (int i = 0; i < 12; i++) {
+                  for (int i = 0; i < 16; i++) {
                       Network wifi = readyWifi(context);
                       if (wifi != null) return wifi;
-                      if (!hasSsidPermission(context)) return null;
-                      Thread.sleep(350);
+                      Thread.sleep(300);
                   }
                   return readyWifi(context);
+              }
+
+              static boolean has(Context context, Network network, int capability) {
+                  NetworkCapabilities caps = context.getSystemService(ConnectivityManager.class).getNetworkCapabilities(network);
+                  return caps != null && caps.hasCapability(capability);
+              }
+
+              static boolean captive(Context context, Network network) {
+                  return has(context, network, NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL);
+              }
+
+              /** One line about the current networks, for the diagnostic history. */
+              static String describe(Context context) {
+                  ConnectivityManager manager = context.getSystemService(ConnectivityManager.class);
+                  Network active = manager.getActiveNetwork();
+                  NetworkCapabilities activeCaps = active == null ? null : manager.getNetworkCapabilities(active);
+                  StringBuilder text = new StringBuilder("varsayılan=").append(activeCaps == null ? "yok"
+                          : activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ? "wifi"
+                          : activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ? "mobil" : "diğer");
+                  List<Network> networks = wifiNetworks(manager);
+                  if (networks.isEmpty()) text.append(" wifi=yok");
+                  for (Network network : networks) {
+                      String ssid = ssidOf(context, manager, network, networks.size() == 1);
+                      text.append(" wifi[ad=").append(ssid == null ? "gizli" : "\"Turing\"".equals(ssid) ? "Turing" : "başka")
+                              .append(" ip=").append(hasIpv4(manager.getLinkProperties(network)))
+                              .append(" geçit=").append(reachesGateway(manager.getLinkProperties(network)))
+                              .append(" portal=").append(captive(context, network))
+                              .append(" onaylı=").append(has(context, network, NetworkCapabilities.NET_CAPABILITY_VALIDATED)).append(']');
+                  }
+                  return text.toString();
               }
 
               static String encode(String value) throws IOException {
@@ -287,8 +423,8 @@ jobs:
                           (HttpURLConnection) network.openConnection(new URL(url), Proxy.NO_PROXY);
                   try {
                       connection.setInstanceFollowRedirects(false);
-                      connection.setConnectTimeout(3000);
-                      connection.setReadTimeout(4000);
+                      connection.setConnectTimeout(4000);
+                      connection.setReadTimeout(5000);
                       connection.setUseCaches(false);
                       java.net.URI uri = java.net.URI.create(url);
                       if (cookies != null) {
@@ -333,67 +469,124 @@ jobs:
                   }
               }
 
-              static String findPortalMagic(Network wifi) throws InterruptedException {
-                  java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(PROBES.length);
-                  java.util.List<java.util.concurrent.Callable<String>> tasks = new java.util.ArrayList<>();
-                  for (String url : PROBES) {
+              static final class Probe {
+                  final boolean online;
+                  final String magic;
+                  Probe(boolean online, String magic) { this.online = online; this.magic = magic; }
+              }
+
+              /** Asks several addresses in parallel; the first clear answer wins. Null means no clear answer. */
+              private static Probe probe(Network wifi, String[] urls, long millis) throws InterruptedException {
+                  ExecutorService pool = Executors.newFixedThreadPool(urls.length);
+                  List<Callable<Probe>> tasks = new ArrayList<>();
+                  for (String url : urls) {
                       tasks.add(() -> {
                           Response response = request(wifi, url, null);
+                          if (response.status == HttpURLConnection.HTTP_NO_CONTENT && url.endsWith("/generate_204")) return new Probe(true, null);
                           Matcher matcher = PORTAL_URL.matcher(response.content);
-                          if (response.status >= 200 && response.status < 400 && matcher.find()) return matcher.group(1);
-                          throw new IOException("Portal probe did not match");
+                          if (response.status >= 200 && response.status < 400 && matcher.find()) return new Probe(false, matcher.group(1));
+                          throw new IOException("No clear answer");
                       });
                   }
                   try {
-                      return pool.invokeAny(tasks, 3200, java.util.concurrent.TimeUnit.MILLISECONDS);
-                  } catch (java.util.concurrent.ExecutionException | java.util.concurrent.TimeoutException e) {
+                      return pool.invokeAny(tasks, millis, TimeUnit.MILLISECONDS);
+                  } catch (ExecutionException | TimeoutException e) {
                       return null;
                   } finally {
                       pool.shutdownNow();
                   }
               }
 
-              private static boolean isOnline(Network wifi) {
+              private static Probe probeFully(Network wifi) throws InterruptedException {
+                  Probe result = probe(wifi, ALL, 4500);
+                  if (result != null) return result;
+                  Thread.sleep(500); // A network that has just connected can lose its first packets.
+                  return probe(wifi, ALL, 6000);
+              }
+
+              static String findPortalMagic(Network wifi) throws InterruptedException {
+                  Probe result = probeFully(wifi);
+                  return result == null ? null : result.magic;
+              }
+
+              /**
+               * Android keeps routing the phone over mobile data until it has re-checked the Wi-Fi itself, which
+               * can take minutes after a login it did not see. Reporting working access makes it re-check now.
+               */
+              private static boolean settle(Context context, Network wifi) throws InterruptedException {
+                  ConnectivityManager manager = context.getSystemService(ConnectivityManager.class);
+                  for (int i = 0; i < 20; i++) {
+                      if (has(context, wifi, NetworkCapabilities.NET_CAPABILITY_VALIDATED)) return true;
+                      if (i % 8 == 0) manager.reportNetworkConnectivity(wifi, true);
+                      Thread.sleep(300);
+                  }
+                  return has(context, wifi, NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+              }
+
+              static String login(Context context, String tckn, String password) { return login(context, tckn, password, null); }
+
+              /** With a monitor this is an automatic check: null means there was nothing to do. */
+              static String login(Context context, String tckn, String password, MonitorService monitor) {
+                  Runnable release = null;
+                  boolean locked = false;
                   try {
-                      return request(wifi, INTERNET_CHECK, null).status == HttpURLConnection.HTTP_NO_CONTENT;
-                  } catch (IOException ignored) {
-                      return false;
+                      locked = monitor == null ? LOCK.tryLock(20, TimeUnit.SECONDS) : LOCK.tryLock();
+                      if (!locked) return monitor == null ? "Başka bir Turing işlemi sürüyor. Tekrar dene." : null;
+                      release = hold(context);
+                      String before = describe(context);
+                      String result = attempt(context, tckn, password, monitor);
+                      if (result != null && !(monitor != null && result.equals(ONLINE))) {
+                          log(context, (monitor == null ? "Giriş: " : "Otomatik: ") + result + "\n    önce: " + before + "\n    sonra: " + describe(context));
+                      }
+                      return result;
+                  } catch (InterruptedException error) {
+                      Thread.currentThread().interrupt();
+                      return "Giriş denemesi kesildi";
+                  } finally {
+                      if (release != null) release.run();
+                      if (locked) LOCK.unlock();
                   }
               }
 
-              static String login(Context context, String tckn, String password) {
-                  return login(context, tckn, password, null);
-              }
-
-              static String login(Context context, String tckn, String password, Network expected) {
-                  if (!LOGIN_RUNNING.compareAndSet(false, true)) return "Giriş zaten deneniyor";
-                  String stage = "Wi-Fi seçimi";
-                  try {
-                      if (!hasSsidPermission(context)) return "Kesin konum izni gerekli";
-                      Network wifi = expected == null ? awaitWifi(context) : readyWifi(context);
-                      if (expected != null && !expected.equals(wifi)) return "Turing ağı değişti.";
-                      if (wifi == null) return "Turing bağlantısı bulunamadı. Wi-Fi ayarlarından ağı seç.";
-                      if (!hasSsidPermission(context) || !onTuring(context)) {
-                          return "Turing Wi-Fi adını doğrulayamadım. Ağı ve konum ayarlarını kontrol et.";
+              private static String attempt(Context context, String tckn, String password, MonitorService monitor) throws InterruptedException {
+                  String failure = "Turing bağlantısı bulunamadı. Wi-Fi ayarlarından ağı seç.";
+                  for (int round = 0; round < 2; round++) {
+                      // Looked up again in each round, because Android may have reconnected in between.
+                      Network wifi = monitor == null ? awaitWifi(context) : readyWifi(context);
+                      if (wifi == null) return monitor == null ? failure : null;
+                      boolean quiet = monitor != null && !captive(context, wifi);
+                      Probe state = quiet ? probe(wifi, LIGHT, 5000) : probeFully(wifi);
+                      if (state == null) {
+                          if (quiet) return null;
+                          failure = "Turing portalı veya internet doğrulanamadı";
+                          continue;
                       }
-
-                      String magic = findPortalMagic(wifi);
-                      if (magic == null) {
-                          return isOnline(wifi) ? "Wi-Fi internete bağlı" : "Turing portalı veya internet doğrulanamadı";
-                      }
-
-                      stage = "Portal oturum hazırlığı";
-                      Response preparation = request(wifi, AUTH + "fgtauth?" + magic, null);
-                      if (preparation.status < 200 || preparation.status >= 400) {
-                          return "Turing portalı yanıt vermedi (HTTP " + preparation.status + ")";
+                      if (state.online) return settle(context, wifi) ? ONLINE : ONLINE + ON_MOBILE;
+                      try {
+                          Response preparation = request(wifi, AUTH + "fgtauth?" + state.magic, null);
+                          if (preparation.status < 200 || preparation.status >= 400) {
+                              failure = "Turing portalı yanıt vermedi (HTTP " + preparation.status + ")";
+                              continue;
+                          }
+                      } catch (IOException | SecurityException error) {
+                          failure = "Portal oturum hazırlığı tamamlanamadı (" + error.getClass().getSimpleName() + ")";
+                          continue;
                       }
                       if (!wifi.equals(findWifi(context))) {
-                          return "Giriş sırasında Wi-Fi bağlantısı değişti";
+                          failure = "Giriş sırasında Wi-Fi bağlantısı değişti";
+                          continue;
                       }
-                      if (expected != null && !((MonitorService) context).canPost(expected, tckn, password)) {
-                          return "Otomatik giriş iptal edildi.";
-                      }
-                      stage = "Portal giriş isteği";
+                      if (monitor != null && !monitor.canPost(tckn, password)) return null;
+                      // The password is sent once per login. After this point only the outcome is checked.
+                      return submit(context, wifi, state.magic, tckn, password);
+                  }
+                  return failure;
+              }
+
+              private static String submit(Context context, Network wifi, String magic, String tckn, String password) throws InterruptedException {
+                  SharedPreferences cfg = context.getSharedPreferences("cfg", Context.MODE_PRIVATE);
+                  String failure = "Giriş sonucu doğrulanamadı. Turing portalını kontrol et.";
+                  try {
                       Response response = request(wifi, AUTH,
                               "magic=" + encode(magic)
                               + "&regselect=%23"
@@ -401,25 +594,23 @@ jobs:
                               + "&password=" + encode(password)
                               + "&subbutton=" + encode("Giriş"));
                       if (response.content.contains("Auth=Failed")) {
-                          android.content.SharedPreferences cfg = context.getSharedPreferences("cfg", Context.MODE_PRIVATE);
                           if (password.equals(cfg.getString("sifre", ""))) cfg.edit().putBoolean("rejected", true).apply();
-                          return "Giriş reddedildi. SMS şifresini ve geçerlilik süresini kontrol et.";
+                          return REJECTED;
                       }
-                      if (response.status < 200 || response.status >= 400) {
-                          return "Turing giriş isteği başarısız (HTTP " + response.status + ")";
-                      }
-                      if (isOnline(wifi)) return "Giriş yapıldı";
-                      Thread.sleep(400);
-                      if (isOnline(wifi)) return "Giriş yapıldı";
-                      return "Giriş sonucu doğrulanamadı. Turing portalını kontrol et.";
-                  } catch (InterruptedException error) {
-                      Thread.currentThread().interrupt();
-                      return "Giriş denemesi kesildi";
+                      if (response.status >= 400) failure = "Turing giriş isteği başarısız (HTTP " + response.status + ")";
                   } catch (IOException | SecurityException error) {
-                      return stage + " tamamlanamadı (" + error.getClass().getSimpleName() + ")";
-                  } finally {
-                      LOGIN_RUNNING.set(false);
+                      // The gateway may have accepted the login even though the reply was lost.
+                      failure = "Portal giriş isteği tamamlanamadı (" + error.getClass().getSimpleName() + ")";
                   }
+                  for (int pause : new int[]{0, 400, 800, 1500}) {
+                      Thread.sleep(pause);
+                      Probe state = probe(wifi, ALL, 4000);
+                      if (state != null && state.online) {
+                          if (password.equals(cfg.getString("sifre", ""))) cfg.edit().remove("rejected").apply();
+                          return settle(context, wifi) ? DONE : DONE + ON_MOBILE;
+                      }
+                  }
+                  return failure;
               }
           }
           EOF
@@ -431,8 +622,11 @@ jobs:
           import android.Manifest;
           import android.app.*;
           import android.content.*;
+          import android.content.pm.PackageManager;
+          import android.content.res.ColorStateList;
           import android.graphics.*;
-          import android.graphics.drawable.GradientDrawable;
+          import android.graphics.drawable.*;
+          import android.net.*;
           import android.os.*;
           import android.provider.Settings;
           import android.text.InputType;
@@ -440,16 +634,53 @@ jobs:
           import android.widget.*;
 
           public class MainActivity extends Activity implements SharedPreferences.OnSharedPreferenceChangeListener {
-              private static final int INK = 0xff122942, TEAL = 0xff006e66, MUTED = 0xff506577;
-              private static final int PAPER = 0xfff2f6f7, WHITE = Color.WHITE;
+              private static final int INK = 0xff232327, RED = 0xffce202b, MUTED = 0xff66646a, LINE = 0xffebe7e2;
+              private static final int PAPER = 0xfff6f4f1, WHITE = Color.WHITE, TINT = 0xfffbe9ea;
+              private static final int SMS_PERMISSION = 3;
+              private final Handler main = new Handler(Looper.getMainLooper());
+              private final Runnable refresh = this::refresh;
               private SharedPreferences cfg;
-              private TextView status;
+              private TextView headline, status, saved;
+              private View dot;
+              private Button primary, register;
               private EditText password;
-              private Switch monitor;
+              private Switch monitor, sms;
               private boolean updating;
               private String pendingAction;
+              private AlertDialog profileDialog;
+              private ConnectivityManager.NetworkCallback network;
               private final String[] keys = {"tckn","firstname","lastname","dogumyili","countries","mobile"};
               private final String[] labels = {"TCKN","Ad","Soyad","Doğum yılı","Ülke kodu","Cep telefonu"};
+
+              /** The app's motif: a road running to the horizon, with Wi-Fi waves rising where it ends. */
+              private final class Horizon extends View {
+                  private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+                  private final Path road = new Path();
+                  Horizon() {
+                      super(MainActivity.this);
+                      setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
+                  }
+                  @Override protected void onDraw(Canvas canvas) {
+                      float w = getWidth(), h = getHeight(), x = w - dp(88), y = h * .62f;
+                      paint.setStyle(Paint.Style.STROKE);
+                      paint.setStrokeCap(Paint.Cap.ROUND);
+                      paint.setStrokeWidth(dp(7));
+                      for (int i = 1; i <= 5; i++) {
+                          float r = dp(6 + 22 * i);
+                          paint.setColor(Color.argb(74 - 12 * i, 255, 255, 255));
+                          canvas.drawArc(x - r, y - r, x + r, y + r, 225, 90, false, paint);
+                      }
+                      paint.setStyle(Paint.Style.FILL);
+                      paint.setColor(0x24ffffff);
+                      road.reset();
+                      road.moveTo(x - dp(4), y + dp(6));
+                      road.lineTo(x + dp(4), y + dp(6));
+                      road.lineTo(x + dp(62), h);
+                      road.lineTo(x - dp(62), h);
+                      road.close();
+                      canvas.drawPath(road, paint);
+                  }
+              }
 
               private int dp(int value) { return Math.round(value * getResources().getDisplayMetrics().density); }
 
@@ -458,6 +689,11 @@ jobs:
                   shape.setColor(color);
                   shape.setCornerRadius(dp(radius));
                   return shape;
+              }
+
+              private Drawable touch(int color, int radius) {
+                  return new RippleDrawable(ColorStateList.valueOf(color == RED || color == INK ? 0x40ffffff : 0x1f000000),
+                          shape(color, radius), shape(WHITE, radius));
               }
 
               private void add(LinearLayout parent, View view, int space) {
@@ -474,24 +710,33 @@ jobs:
                   return layout;
               }
 
+              private LinearLayout card(LinearLayout parent, int space) {
+                  LinearLayout card = column(18);
+                  card.setBackground(shape(WHITE, 24));
+                  add(parent, card, space);
+                  return card;
+              }
+
               private TextView text(LinearLayout parent, String value, int size, int color, int space) {
                   TextView label = new TextView(this);
                   label.setText(value);
                   label.setTextColor(color);
                   label.setTextSize(size);
-                  if (size >= 18) label.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+                  if (size >= 17) label.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
                   add(parent, label, space);
                   return label;
               }
 
-              private Button button(LinearLayout parent, String title, boolean primary, View.OnClickListener click) {
+              private Button button(LinearLayout parent, String title, int color, View.OnClickListener click) {
                   Button b = new Button(this);
                   b.setText(title);
                   b.setTextSize(16);
                   b.setAllCaps(false);
-                  b.setTextColor(primary ? WHITE : TEAL);
-                  b.setBackground(shape(primary ? TEAL : 0xffdef1ed, 15));
-                  b.setMinHeight(dp(52));
+                  b.setStateListAnimator(null);
+                  b.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+                  b.setTextColor(color == RED || color == INK ? WHITE : RED);
+                  b.setBackground(touch(color, 18));
+                  b.setMinHeight(dp(56));
                   b.setOnClickListener(click);
                   add(parent, b, 12);
                   return b;
@@ -506,57 +751,114 @@ jobs:
                   input.setInputType(type);
                   input.setTextColor(INK);
                   input.setText(cfg.getString(key, key.equals("countries") ? "+90" : ""));
-                  input.setPadding(dp(15),dp(12),dp(15),dp(12));
-                  input.setBackground(shape(PAPER, 12));
-                  input.setMinHeight(dp(50));
+                  input.setPadding(dp(16),dp(12),dp(16),dp(12));
+                  input.setBackground(shape(PAPER, 14));
+                  input.setMinHeight(dp(52));
                   add(parent, input, 6);
                   return input;
+              }
+
+              private Switch toggle(LinearLayout parent, String title, String detail, int space) {
+                  Switch s = new Switch(this);
+                  s.setText(title);
+                  s.setTextColor(INK);
+                  s.setTextSize(17);
+                  s.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+                  s.setMinHeight(dp(48));
+                  s.setSwitchPadding(dp(12));
+                  int[][] states = {{android.R.attr.state_checked}, {}};
+                  s.setThumbTintList(new ColorStateList(states, new int[]{RED, 0xffffffff}));
+                  s.setTrackTintList(new ColorStateList(states, new int[]{0xffe58a90, 0xff8a878d}));
+                  add(parent, s, space);
+                  text(parent, detail, 14, MUTED, 0).setPadding(0, 0, dp(64), 0);
+                  return s;
+              }
+
+              private void row(LinearLayout parent, String title, Runnable click) {
+                  if (parent.getChildCount() > 0) {
+                      View line = new View(this);
+                      line.setBackgroundColor(LINE);
+                      LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, Math.max(1, dp(1)));
+                      params.setMargins(dp(18), 0, dp(18), 0);
+                      parent.addView(line, params);
+                  }
+                  LinearLayout row = new LinearLayout(this);
+                  row.setGravity(Gravity.CENTER_VERTICAL);
+                  row.setPadding(dp(18), 0, dp(18), 0);
+                  row.setMinimumHeight(dp(56));
+                  row.setBackground(touch(WHITE, 24));
+                  TextView label = new TextView(this);
+                  label.setText(title);
+                  label.setTextColor(INK);
+                  label.setTextSize(16);
+                  row.addView(label, new LinearLayout.LayoutParams(0, -2, 1));
+                  TextView arrow = new TextView(this);
+                  arrow.setText("›");
+                  arrow.setTextColor(MUTED);
+                  arrow.setTextSize(22);
+                  arrow.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+                  row.addView(arrow);
+                  row.setOnClickListener(v -> click.run());
+                  parent.addView(row, new LinearLayout.LayoutParams(-1, -2));
               }
 
               @Override protected void onCreate(Bundle state) {
                   super.onCreate(state);
                   cfg = getSharedPreferences("cfg", MODE_PRIVATE);
-                  getWindow().setStatusBarColor(PAPER);
-                  getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR);
                   ScrollView scroll = new ScrollView(this);
-                  scroll.setBackgroundColor(PAPER);
-                  LinearLayout root = column(20);
-                  int width = Math.min(getResources().getDisplayMetrics().widthPixels, dp(540));
+                  scroll.setFillViewport(true);
+                  LinearLayout root = column(16);
+                  int width = Math.min(getResources().getDisplayMetrics().widthPixels, dp(560));
                   scroll.addView(root, new FrameLayout.LayoutParams(width, -2, Gravity.CENTER_HORIZONTAL));
-                  LinearLayout banner = column(22);
-                  banner.setBackground(shape(INK, 24));
-                  add(root, banner, 4);
-                  TextView title = text(banner, "Turing", 30, WHITE, 0);
-                  title.setCompoundDrawablesWithIntrinsicBounds(0, 0, R.drawable.signal, 0);
-                  status = text(banner, "", 15, 0xffb8eae1, 12);
-                  status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
 
-                  LinearLayout login = column(18);
-                  login.setBackground(shape(WHITE, 22));
-                  add(root, login, 16);
-                  text(login, "Günlük giriş", 20, INK, 0);
-                  password = field(login, "SMS şifresi", "sifre", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+                  // Connection status
+                  FrameLayout hero = new FrameLayout(this);
+                  GradientDrawable paint = new GradientDrawable(GradientDrawable.Orientation.TL_BR, new int[]{0xffdc2a35, 0xff9f111c});
+                  paint.setCornerRadius(dp(28));
+                  hero.setBackground(paint);
+                  hero.setClipToOutline(true);
+                  hero.addView(new Horizon(), new FrameLayout.LayoutParams(-1, -1));
+                  LinearLayout info = column(24);
+                  info.setMinimumHeight(dp(212));
+                  info.setGravity(Gravity.BOTTOM);
+                  LinearLayout place = new LinearLayout(this);
+                  place.setGravity(Gravity.CENTER_VERTICAL);
+                  dot = new View(this);
+                  place.addView(dot, new LinearLayout.LayoutParams(dp(10), dp(10)));
+                  TextView name = new TextView(this);
+                  name.setText("Turing Wi-Fi");
+                  name.setTextColor(WHITE);
+                  name.setTextSize(15);
+                  name.setPadding(dp(8), 0, 0, 0);
+                  place.addView(name);
+                  add(info, place, 0);
+                  headline = text(info, "", 28, WHITE, 8);
+                  headline.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+                  status = text(info, "", 15, 0xffffe3e4, 6);
+                  hero.addView(info, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM));
+                  add(root, hero, 0);
+
+                  // The two daily actions
+                  LinearLayout actions = column(0);
+                  add(root, actions, 0);
+                  primary = button(actions, "Giriş yap", RED, v -> begin(LoginService.LOGIN));
+                  register = button(actions, "Günlük kayıt yap", INK, v -> begin(LoginService.REGISTER));
+
+                  LinearLayout code = card(root, 16);
+                  password = field(code, "Bugünkü SMS şifresi", "sifre", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
+                  password.setTextSize(24);
+                  password.setLetterSpacing(.12f);
                   password.setSelectAllOnFocus(true);
                   password.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_GO);
-                  Button go = button(login, "Giriş yap", true, v -> begin(LoginService.LOGIN));
                   password.setOnEditorActionListener((v, action, event) -> {
                       if (action != android.view.inputmethod.EditorInfo.IME_ACTION_GO) return false;
-                      go.performClick();
+                      primary.performClick();
                       return true;
                   });
-                  button(login, "Günlük kayıt iste", false, v -> begin(LoginService.REGISTER));
-                  LinearLayout auto = column(18);
-                  auto.setBackground(shape(WHITE, 22));
-                  add(root, auto, 14);
-                  monitor = new Switch(this);
-                  monitor.setText("Otomatik giriş");
-                  monitor.setTextColor(INK);
-                  monitor.setTextSize(18);
-                  monitor.setMinHeight(dp(48));
-                  monitor.setSwitchPadding(dp(12));
-                  monitor.setThumbTintList(android.content.res.ColorStateList.valueOf(TEAL));
-                  add(auto, monitor, 0);
-                  text(auto, "Android oturum istediğinde kayıtlı şifreyle bir kez dener.", 14, MUTED, 0);
+                  saved = text(code, "", 14, MUTED, 8);
+
+                  LinearLayout auto = card(root, 12);
+                  monitor = toggle(auto, "Otomatik giriş", "Oturum düşünce kayıtlı şifreyle yeniden girer.", 0);
                   monitor.setOnCheckedChangeListener((v, checked) -> {
                       if (updating) return;
                       if (checked) begin("monitor");
@@ -565,13 +867,91 @@ jobs:
                           stopService(new Intent(this, MonitorService.class));
                       }
                   });
-                  button(root, "Kişisel bilgiler ve kayıt onayı", false, v -> profile());
-                  TextView settings = text(root, "Wi-Fi ayarları", 15, TEAL, 8);
-                  settings.setGravity(Gravity.CENTER);
-                  settings.setMinHeight(dp(48));
-                  settings.setOnClickListener(v -> startActivity(new Intent(Settings.ACTION_WIFI_SETTINGS)));
+                  sms = toggle(auto, "Şifreyi SMS’ten al", "Kayıttan sonra yalnızca TURING mesajındaki şifreyi okur.", 14);
+                  sms.setOnCheckedChangeListener((v, checked) -> {
+                      if (updating) return;
+                      cfg.edit().putBoolean("sms_auto", checked).apply();
+                      if (checked && !allowed(Manifest.permission.RECEIVE_SMS)) askSms();
+                  });
+                  if (!getPackageManager().hasSystemFeature(PackageManager.FEATURE_TELEPHONY)) {
+                      sms.setVisibility(View.GONE);
+                      auto.getChildAt(auto.getChildCount() - 1).setVisibility(View.GONE);
+                  }
+
+                  LinearLayout more = card(root, 12);
+                  more.setPadding(0, 0, 0, 0);
+                  row(more, "Bilgilerim ve kayıt onayı", this::profile);
+                  row(more, "Wi-Fi ayarları", () -> startActivity(new Intent(Settings.ACTION_WIFI_SETTINGS)));
+                  row(more, "Tanı kaydını kopyala", this::copyLog);
+
                   setContentView(scroll);
-                  if (state == null && cfg.getString("tckn", "").isEmpty()) profile();
+                  if (state == null) {
+                      if (cfg.getString("tckn", "").isEmpty()) profile();
+                      else askSmsOnce();
+                  }
+              }
+
+              private void copyLog() {
+                  String log = Build.MANUFACTURER + " " + Build.MODEL + " · Android " + Build.VERSION.RELEASE + " (" + Build.DISPLAY + ")\n"
+                          + "SMS izni: " + allowed(Manifest.permission.RECEIVE_SMS) + "\nşimdi: " + Portal.describe(this) + "\n" + cfg.getString("log", "");
+                  getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("Turing", log));
+                  Toast.makeText(this, "Tanı kaydı kopyalandı", Toast.LENGTH_SHORT).show();
+              }
+
+              private boolean allowed(String permission) { return checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED; }
+
+              private void askSms() {
+                  cfg.edit().putBoolean("sms_asked", true).apply();
+                  requestPermissions(new String[]{Manifest.permission.RECEIVE_SMS}, SMS_PERMISSION);
+              }
+
+              private void askSmsOnce() {
+                  if (!allowed(Manifest.permission.RECEIVE_SMS) && !cfg.getBoolean("sms_asked", false)
+                          && getPackageManager().hasSystemFeature(PackageManager.FEATURE_TELEPHONY)) askSms();
+              }
+
+              /** Android can block this permission for apps installed outside a store until the user lifts it once. */
+              private void explainSms() {
+                  new AlertDialog.Builder(this).setTitle("SMS izni verilmedi")
+                          .setMessage("Şifrenin kendiliğinden alınması için SMS izni gerekiyor.\n\nİzin ekranı çıkmadıysa: Uygulama bilgisi ekranında sağ üstteki ⋮ menüsünden “Kısıtlı ayarlara izin ver”i seç. Sonra İzinler → SMS → İzin ver.\n\nİzin vermezsen şifreyi bildirimden yazabilirsin.")
+                          .setNegativeButton("Şimdi değil", null)
+                          .setPositiveButton("Uygulama bilgisi", (d, w) -> startActivity(new Intent(
+                                  Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + getPackageName()))))
+                          .show();
+              }
+
+              private void refreshSoon() {
+                  main.removeCallbacks(refresh);
+                  main.postDelayed(refresh, 150);
+              }
+
+              private void refresh() {
+                  Network wifi = Portal.readyWifi(this);
+                  boolean online = wifi != null && Portal.has(this, wifi, NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+                  boolean captive = wifi != null && Portal.captive(this, wifi);
+                  int phase = LoginService.phase;
+                  boolean working = phase == LoginService.LOGGING_IN || phase == LoginService.REGISTERING;
+                  headline.setText(phase == LoginService.LOGGING_IN ? "Giriş yapılıyor…"
+                          : phase == LoginService.REGISTERING ? "Kayıt yapılıyor…"
+                          : online ? "İnternete bağlısın"
+                          : phase == LoginService.WAITING_SMS ? "SMS bekleniyor…"
+                          : captive ? "Giriş gerekiyor"
+                          : wifi != null ? "Turing’e bağlısın"
+                          : Portal.onOtherWifi(this) ? "Başka bir Wi-Fi’dasın" : "Turing’e bağlı değilsin");
+                  dot.setBackground(shape(online ? 0xff7ff0b8 : working || phase == LoginService.WAITING_SMS ? 0xffffd27a : 0x99ffffff, 5));
+                  primary.setText(wifi == null ? "Bağlan ve giriş yap" : online ? "Bağlantıyı denetle" : "Giriş yap");
+                  primary.setEnabled(!working);
+                  register.setEnabled(!working);
+                  primary.setAlpha(working ? .55f : 1);
+                  register.setAlpha(working ? .55f : 1);
+                  status.setText(cfg.getString("son", "Önce günlük kayıt yap, sonra SMS şifresiyle gir."));
+                  long time = cfg.getLong("sifre_time", 0);
+                  saved.setText(cfg.getString("sifre", "").isEmpty() ? "Henüz şifre yok. Günlük kayıt yapınca SMS ile gelir."
+                          : cfg.getBoolean("rejected", false) ? "Portal bu şifreyi reddetti. Yeniden kayıt yap."
+                          : time == 0 ? "Kayıtlı şifre"
+                          : (android.text.format.DateUtils.isToday(time) ? "Bugün " : "Eski şifre: ")
+                                  + android.text.format.DateFormat.format(android.text.format.DateUtils.isToday(time) ? "HH:mm" : "dd.MM HH:mm", time) + " kaydedildi");
+                  sync();
               }
 
               private void profile() {
@@ -584,8 +964,7 @@ jobs:
                               i >= 4 ? InputType.TYPE_CLASS_PHONE : InputType.TYPE_CLASS_TEXT;
                       entries[i] = field(form, labels[i], keys[i], type);
                   }
-                  button(form, "Portalı ve KVKK belgesini aç", false, v ->
-                          startActivity(new Intent(this, RegisterActivity.class)));
+                  Button portal = button(form, "Portalı ve KVKK belgesini aç", TINT, null);
                   CheckBox agree = new CheckBox(this);
                   agree.setText("KVKK metnini ve koşulları okudum. Kayıt istediğimde formu gönder.");
                   agree.setTextColor(INK);
@@ -594,12 +973,13 @@ jobs:
                   AlertDialog dialog = new AlertDialog.Builder(this).setTitle("Bilgilerim").setView(scroll)
                           .setNegativeButton("Vazgeç", null).setPositiveButton("Kaydet", null).create();
                   dialog.show();
-                  dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+                  profileDialog = dialog;
+                  java.util.function.BooleanSupplier save = () -> {
                       String id = entries[0].getText().toString().trim();
                       if (!id.matches("[0-9]{11}")) {
                           entries[0].setError("11 haneli TCKN gir.");
                           entries[0].requestFocus();
-                          return;
+                          return false;
                       }
                       SharedPreferences.Editor editor = cfg.edit().putBoolean("auto_register", agree.isChecked());
                       if (!id.equals(cfg.getString("tckn",""))) {
@@ -609,9 +989,30 @@ jobs:
                       }
                       for (int i = 0; i < keys.length; i++) editor.putString(keys[i], entries[i].getText().toString().trim());
                       editor.apply();
+                      return true;
+                  };
+                  dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+                      if (!save.getAsBoolean()) return;
                       dialog.dismiss();
-                      status.setText("Bilgiler kaydedildi");
+                      Toast.makeText(this, "Bilgiler kaydedildi", Toast.LENGTH_SHORT).show();
+                      askSmsOnce();
                   });
+                  // Saved first, because the portal form is filled from the stored details.
+                  portal.setOnClickListener(v -> {
+                      if (entries[0].getText().toString().trim().isEmpty() || save.getAsBoolean()) {
+                          startActivityForResult(new Intent(this, RegisterActivity.class), 5);
+                      }
+                  });
+              }
+
+              @Override protected void onActivityResult(int code, int result, Intent data) {
+                  super.onActivityResult(code, result, data);
+                  if (code == 5 && result == RESULT_OK && profileDialog != null) profileDialog.dismiss();
+              }
+
+              @Override protected void onDestroy() {
+                  if (profileDialog != null) profileDialog.dismiss();
+                  super.onDestroy();
               }
 
               private void begin(String action) {
@@ -623,19 +1024,15 @@ jobs:
                   }
                   if (!LoginService.REGISTER.equals(action)) {
                       String value = password.getText().toString().trim();
-                      if (value.isEmpty() || (cfg.getBoolean("rejected",false) && value.equals(cfg.getString("sifre","")))) {
+                      if (value.isEmpty() || ("monitor".equals(action) && cfg.getBoolean("rejected",false) && value.equals(cfg.getString("sifre","")))) {
                           password.setError("Yeni SMS şifresini gir.");
                           return;
                       }
-                      cfg.edit().putString("sifre", value).remove("rejected").apply();
+                      LoginService.savePassword(cfg, value);
                   }
                   pendingAction = action;
-                  if (!Portal.hasSsidPermission(this)) {
-                      requestPermissions(new String[]{Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION}, 1);
-                      return;
-                  }
                   if (Build.VERSION.SDK_INT >= 33 && !LoginService.LOGIN.equals(action)
-                          && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                          && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
                       requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 2);
                       return;
                   }
@@ -644,28 +1041,34 @@ jobs:
 
               @Override public void onRequestPermissionsResult(int code, String[] names, int[] results) {
                   super.onRequestPermissionsResult(code, names, results);
+                  if (code == SMS_PERMISSION) {
+                      boolean granted = allowed(Manifest.permission.RECEIVE_SMS);
+                      if (granted) cfg.edit().putBoolean("sms_auto", true).apply();
+                      sync();
+                      if (!granted && results.length > 0) explainSms();
+                      return;
+                  }
                   if (pendingAction == null) return;
-                  if (!Portal.hasSsidPermission(this)) status.setText("Turing ağını tanımak için kesin konum izni gerekiyor.");
-                  else if (code == 1) begin(pendingAction);
-                  else launch(pendingAction);
+                  launch(pendingAction);
               }
 
               private void launch(String action) {
                   pendingAction = null;
                   if ("monitor".equals(action)) {
-                      if (Build.VERSION.SDK_INT >= 28 && !getSystemService(android.location.LocationManager.class).isLocationEnabled()) {
-                          status.setText("Otomatik giriş için cihaz konumunu aç.");
+                      cfg.edit().putBoolean("monitor",true).apply();
+                      if (!MonitorService.ensure(this)) {
+                          cfg.edit().putBoolean("monitor",false).apply();
+                          cfg.edit().putString("son", "Otomatik giriş başlatılamadı.").apply();
                           return;
                       }
-                      cfg.edit().putBoolean("monitor",true).apply();
-                      Intent service = new Intent(this, MonitorService.class);
-                      try {
-                          if (Build.VERSION.SDK_INT >= 26) startForegroundService(service);
-                          else startService(service);
-                          status.setText("Turing oturum isteği bekleniyor");
-                      } catch (SecurityException | IllegalStateException e) {
-                          cfg.edit().putBoolean("monitor",false).apply();
-                          status.setText("Otomatik giriş başlatılamadı.");
+                      cfg.edit().putString("son", "Otomatik giriş açık").apply();
+                      JoinActivity.suggest(this);
+                      // Android may only restart a stopped service from the background for exempted apps.
+                      if (!getSystemService(PowerManager.class).isIgnoringBatteryOptimizations(getPackageName())) {
+                          try {
+                              startActivity(new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                                      Uri.parse("package:" + getPackageName())));
+                          } catch (ActivityNotFoundException ignored) { }
                       }
                   } else startActivity(new Intent(this, JoinActivity.class).setAction(action));
               }
@@ -673,21 +1076,33 @@ jobs:
               private void sync() {
                   updating = true;
                   monitor.setChecked(cfg.getBoolean("monitor", false));
+                  sms.setChecked(LoginService.readsSms(this));
                   updating = false;
               }
               @Override public void onSharedPreferenceChanged(SharedPreferences p, String key) {
-                  if ("monitor".equals(key)) sync();
-                  if ("son".equals(key)) status.setText(p.getString("son",""));
-                  if ("sifre".equals(key)) password.setText(p.getString("sifre",""));
+                  if ("log".equals(key)) return;
+                  if ("sifre".equals(key) && !password.getText().toString().trim().equals(p.getString("sifre", ""))) {
+                      password.setText(p.getString("sifre", ""));
+                  }
+                  refreshSoon();
               }
               @Override protected void onStart() {
                   super.onStart();
                   cfg.registerOnSharedPreferenceChangeListener(this);
-                  sync();
-                  status.setText(cfg.getString("son", "Giriş için günlük SMS şifreni gir."));
+                  password.setText(cfg.getString("sifre", ""));
+                  MonitorService.ensure(this);
+                  network = new ConnectivityManager.NetworkCallback() {
+                      @Override public void onCapabilitiesChanged(Network n, NetworkCapabilities caps) { refreshSoon(); }
+                      @Override public void onLinkPropertiesChanged(Network n, LinkProperties links) { refreshSoon(); }
+                      @Override public void onLost(Network n) { refreshSoon(); }
+                  };
+                  getSystemService(ConnectivityManager.class).registerNetworkCallback(Portal.wifiRequest(), network);
+                  refresh();
               }
               @Override protected void onStop() {
                   cfg.unregisterOnSharedPreferenceChangeListener(this);
+                  getSystemService(ConnectivityManager.class).unregisterNetworkCallback(network);
+                  main.removeCallbacks(refresh);
                   super.onStop();
               }
           }
@@ -704,7 +1119,9 @@ jobs:
           public class LoginWidget extends AppWidgetProvider {
               @Override public void onReceive(Context ctx, Intent intent) {
                   super.onReceive(ctx, intent);
-                  if (!Intent.ACTION_MY_PACKAGE_REPLACED.equals(intent.getAction())) return;
+                  boolean boot = Intent.ACTION_BOOT_COMPLETED.equals(intent.getAction());
+                  if (!boot && !Intent.ACTION_MY_PACKAGE_REPLACED.equals(intent.getAction())) return;
+                  MonitorService.ensure(ctx);
                   AppWidgetManager manager = AppWidgetManager.getInstance(ctx);
                   onUpdate(ctx, manager, manager.getAppWidgetIds(new ComponentName(ctx, LoginWidget.class)));
                   new RegisterWidget().onUpdate(ctx, manager, manager.getAppWidgetIds(new ComponentName(ctx, RegisterWidget.class)));
@@ -716,18 +1133,15 @@ jobs:
                           .setAction(register ? LoginService.REGISTER : LoginService.LOGIN);
                   PendingIntent tap = PendingIntent.getActivity(ctx, 0, open, flags);
                   RemoteViews views = new RemoteViews(ctx.getPackageName(), register ? R.layout.register_widget : R.layout.widget);
-                  if (!register) {
-                      String state = ctx.getSharedPreferences("cfg", Context.MODE_PRIVATE).getString("state", "");
-                      int icon = state.equals("ok") ? R.drawable.login_success : state.equals("busy") ? R.drawable.login_pending
-                              : state.equals("error") ? R.drawable.login_error : R.drawable.ic_launcher;
-                      views.setImageViewResource(R.id.btn, icon);
+                  String state = ctx.getSharedPreferences("cfg", Context.MODE_PRIVATE).getString(register ? "register_state" : "state", "");
+                  int icon;
+                  switch (state) {
+                      case "ok": icon = register ? R.drawable.register_success : R.drawable.login_success; break;
+                      case "busy": icon = register ? R.drawable.register_pending : R.drawable.login_pending; break;
+                      case "error": icon = register ? R.drawable.register_error : R.drawable.login_error; break;
+                      default: icon = register ? R.drawable.register_icon : R.drawable.ic_launcher;
                   }
-                  if (register) {
-                      String state = ctx.getSharedPreferences("cfg", Context.MODE_PRIVATE).getString("register_state", "");
-                      if (state.equals("busy")) views.setImageViewResource(R.id.btn, R.drawable.login_pending);
-                      if (state.equals("ok")) views.setImageViewResource(R.id.btn, R.drawable.login_success);
-                      if (state.equals("error")) views.setImageViewResource(R.id.btn, R.drawable.login_error);
-                  }
+                  views.setImageViewResource(R.id.btn, icon);
                   views.setOnClickPendingIntent(R.id.btn, tap);
                   for (int id : ids) manager.updateAppWidget(id, views);
               }
@@ -748,9 +1162,12 @@ jobs:
 
           cat > app/src/main/res/drawable/ic_launcher.xml <<'EOF'
           <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="44dp" android:height="44dp" android:viewportWidth="48" android:viewportHeight="48">
-              <path android:fillColor="#194DA9" android:pathData="M24,2a22,22 0,1 0,0 44a22,22 0,1 0,0 -44"/>
-              <path android:fillColor="@android:color/transparent" android:strokeColor="#FFFFFF" android:strokeWidth="2.8" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M10,19q14,-13 28,0 M15,25q9,-9 18,0 M20,31q4,-4 8,0"/>
-              <path android:fillColor="#9FE8FF" android:pathData="M24,33a2,2 0,1 0,0 4a2,2 0,1 0,0 -4"/>
+              <path android:fillColor="#CE202B" android:pathData="M14,2h20a12,12 0,0 1,12 12v20a12,12 0,0 1,-12 12h-20a12,12 0,0 1,-12 -12v-20a12,12 0,0 1,12 -12z"/>
+              <path android:fillColor="@android:color/transparent" android:strokeColor="#FFFFFF" android:strokeWidth="2.8" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M20.46,21.46 A5,5 0 0 1 27.54,21.46"/>
+              <path android:fillColor="@android:color/transparent" android:strokeColor="#FFFFFF" android:strokeWidth="2.8" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M16.79,17.79 A10.2,10.2 0 0 1 31.21,17.79"/>
+              <path android:fillColor="@android:color/transparent" android:strokeColor="#FFFFFF" android:strokeWidth="2.8" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M13.11,14.11 A15.4,15.4 0 0 1 34.89,14.11"/>
+              <path android:fillColor="#FFFFFF" android:pathData="M22.6,27 L25.4,27 L32,40 L16,40 Z"/>
+              <path android:fillColor="#CE202B" android:pathData="M23.6,30.5 L24.4,30.5 L24.8,34 L23.2,34 Z M23,36.5 L25,36.5 L25.4,40 L22.6,40 Z"/>
           </vector>
           EOF
 
@@ -760,9 +1177,10 @@ jobs:
 
           cat > app/src/main/res/drawable/register_icon.xml <<'EOF'
           <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="44dp" android:height="44dp" android:viewportWidth="48" android:viewportHeight="48">
-              <path android:fillColor="#166B5B" android:pathData="M24,2a22,22 0,1 0,0 44a22,22 0,1 0,0 -44"/>
-              <path android:fillColor="@android:color/transparent" android:strokeColor="#FFFFFF" android:strokeWidth="2.8" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M13,33c0,-8 14,-8 14,0 M20,14a4.5,4.5 0,1 0,0 9a4.5,4.5 0,1 0,0 -9 M33,18v10 M28,23h10"/>
-              
+              <path android:fillColor="#232327" android:pathData="M14,2h20a12,12 0,0 1,12 12v20a12,12 0,0 1,-12 12h-20a12,12 0,0 1,-12 -12v-20a12,12 0,0 1,12 -12z"/>
+              <path android:fillColor="#FFFFFF" android:pathData="M20,11a6,6 0,1 0,0 12a6,6 0,1 0,0 -12"/>
+              <path android:fillColor="#FFFFFF" android:pathData="M8.5,37c0,-7 5,-11 11.5,-11s11.5,4 11.5,11z"/>
+              <path android:fillColor="@android:color/transparent" android:strokeColor="#FF6B70" android:strokeWidth="3" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M36,14v10 M31,19h10"/>
           </vector>
           EOF
 
@@ -781,16 +1199,35 @@ jobs:
 
           cat > app/src/main/java/com/turing/login/LoginService.java <<'EOF'
           package com.turing.login;
+          import android.Manifest;
           import android.app.*;
           import android.content.*;
+          import android.content.pm.PackageManager;
           import android.os.*;
+          import android.provider.Telephony;
+          import android.telephony.SmsMessage;
           import android.widget.Toast;
+          import java.util.concurrent.TimeUnit;
 
           public class LoginService extends Service {
               static final String REGISTER = "com.turing.login.REGISTER";
               static final String LOGIN = "com.turing.login.LOGIN";
+              /** The portal page is sending the form: listen for the SMS. */
+              static final String LISTEN = "com.turing.login.LISTEN";
+              /** The portal page accepted the form: also offer manual entry. */
+              static final String SENT = "com.turing.login.SENT";
+              static final int IDLE = 0, LOGGING_IN = 1, REGISTERING = 2, WAITING_SMS = 3;
+              /** What the service is doing now, for the app screen. */
+              static volatile int phase = IDLE;
+
               private static final String SMS = "sms";
-              private boolean busy;
+              private static final long SMS_WAIT = 10 * 60_000L;
+              private final Handler main = new Handler(Looper.getMainLooper());
+              private final Runnable giveUp = () -> { stopListening(); rest(); };
+              private SharedPreferences cfg;
+              private BroadcastReceiver receiver;
+              private boolean busy, loginNext;
+              private long codeAt = -SMS_WAIT;
 
               static PendingIntent tap(Context context, String action, int flags) {
                   Intent intent = new Intent(context, LoginService.class).setAction(action);
@@ -798,42 +1235,190 @@ jobs:
                           : PendingIntent.getService(context, 0, intent, flags);
               }
 
+              static void send(Context context, String action) {
+                  Intent intent = new Intent(context, LoginService.class).setAction(action);
+                  try {
+                      if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(intent);
+                      else context.startService(intent);
+                  } catch (SecurityException | IllegalStateException e) {
+                      Portal.log(context, "İşlem servisi başlayamadı: " + e.getClass().getSimpleName());
+                  }
+              }
+
+              static boolean readsSms(Context context) {
+                  return context.checkSelfPermission(Manifest.permission.RECEIVE_SMS) == PackageManager.PERMISSION_GRANTED
+                          && context.getSharedPreferences("cfg", MODE_PRIVATE).getBoolean("sms_auto", true);
+              }
+
+              static void savePassword(SharedPreferences cfg, String value) {
+                  SharedPreferences.Editor editor = cfg.edit().putString("sifre", value).remove("rejected");
+                  if (!value.equals(cfg.getString("sifre", ""))) editor.putLong("sifre_time", System.currentTimeMillis());
+                  editor.apply();
+              }
+
               public IBinder onBind(Intent intent) { return null; }
 
               public int onStartCommand(Intent intent, int flags, int id) {
-                  if (busy) return START_NOT_STICKY;
-                  boolean register = intent != null && REGISTER.equals(intent.getAction());
-                  SharedPreferences cfg = getSharedPreferences("cfg", MODE_PRIVATE);
+                  cfg = getSharedPreferences("cfg", MODE_PRIVATE);
+                  String action = intent == null ? LOGIN : intent.getAction();
+                  boolean register = REGISTER.equals(action);
                   try {
-                      startForeground(1, notification("login", "Turing işlemleri", NotificationManager.IMPORTANCE_LOW)
-                              .setContentTitle(register ? "Turing kaydı başlatıldı" : "Turing girişi başlatıldı").build());
-                  } catch (SecurityException e) {
-                      finishJob(cfg, register, "Kesin konum iznini ve cihaz konumunu kontrol et.");
+                      foreground(register ? "Kayıt yapılıyor…" : LISTEN.equals(action) || SENT.equals(action) ? "SMS bekleniyor…" : "Giriş yapılıyor…");
+                  } catch (SecurityException | IllegalStateException e) {
+                      show("Android işlemi başlatmadı. Uygulamayı açıp tekrar dene.");
+                      stopSelf();
                       return START_NOT_STICKY;
                   }
-                  busy = true;
-                  setState(cfg, register, "busy");
+                  MonitorService.ensure(this);
+                  if (LISTEN.equals(action)) {
+                      listen();
+                      rest();
+                      return START_NOT_STICKY;
+                  }
+                  if (SENT.equals(action)) {
+                      if (SystemClock.elapsedRealtime() - codeAt > 60_000) {
+                          offerSms(listen());
+                      }
+                      rest();
+                      return START_NOT_STICKY;
+                  }
                   Bundle reply = intent == null ? null : RemoteInput.getResultsFromIntent(intent);
                   CharSequence typed = reply == null ? null : reply.getCharSequence(SMS);
                   if (typed != null && !typed.toString().trim().isEmpty()) {
-                      cfg.edit().putString("sifre", typed.toString().trim()).remove("rejected").apply();
-                      getSystemService(NotificationManager.class).cancel(2);
-                  }
+                      stopListening();
+                      accept(typed.toString().trim());
+                  } else if (!busy) run(register);
+                  return START_NOT_STICKY;
+              }
+
+              private void foreground(String text) {
+                  startForeground(1, notification("login", "Turing işlemleri", NotificationManager.IMPORTANCE_LOW)
+                          .setContentTitle("Turing").setContentText(text).build());
+              }
+
+              /** Listens only around a registration, and only passes on a message that SmsCode recognises. */
+              private boolean listen() {
+                  if (!readsSms(this)) return false;
+                  main.removeCallbacks(giveUp);
+                  main.postDelayed(giveUp, SMS_WAIT);
+                  if (receiver != null) return true;
+                  receiver = new BroadcastReceiver() {
+                      @Override public void onReceive(Context context, Intent intent) {
+                          SmsMessage[] parts = Telephony.Sms.Intents.getMessagesFromIntent(intent);
+                          if (parts == null || parts.length == 0 || parts[0] == null) return;
+                          StringBuilder body = new StringBuilder();
+                          for (SmsMessage part : parts) if (part != null && part.getMessageBody() != null) body.append(part.getMessageBody());
+                          String code = SmsCode.find(parts[0].getDisplayOriginatingAddress(), body.toString(), cfg.getString("tckn", ""));
+                          if (code == null) return;
+                          Portal.log(LoginService.this, "Turing SMS’i alındı");
+                          stopListening();
+                          accept(code);
+                      }
+                  };
+                  IntentFilter filter = new IntentFilter(Telephony.Sms.Intents.SMS_RECEIVED_ACTION);
+                  // Only the phone system holds BROADCAST_SMS, so other apps cannot send a fake message here.
+                  if (Build.VERSION.SDK_INT >= 33) registerReceiver(receiver, filter, Manifest.permission.BROADCAST_SMS, main, RECEIVER_EXPORTED);
+                  else registerReceiver(receiver, filter, Manifest.permission.BROADCAST_SMS, main);
+                  return true;
+              }
+
+              private void stopListening() {
+                  main.removeCallbacks(giveUp);
+                  if (receiver != null) unregisterReceiver(receiver);
+                  receiver = null;
+              }
+
+              private void accept(String password) {
+                  codeAt = SystemClock.elapsedRealtime();
+                  savePassword(cfg, password);
+                  getSystemService(NotificationManager.class).cancel(2);
+                  if (busy) loginNext = true;
+                  else run(false);
+              }
+
+              private void run(boolean register) {
+                  busy = true;
+                  phase = register ? REGISTERING : LOGGING_IN;
+                  foreground(register ? "Kayıt yapılıyor…" : "Giriş yapılıyor…");
+                  setState(register, "busy");
+                  if (register) listen();
+                  PowerManager.WakeLock awake = getSystemService(PowerManager.class)
+                          .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "turing:job");
+                  awake.acquire(60_000);
                   long start = SystemClock.elapsedRealtime();
                   new Thread(() -> {
                       String tckn = cfg.getString("tckn", "");
                       String secret = cfg.getString("sifre", "");
                       String result;
                       try {
-                          result = register ? Signup.run(this, cfg)
+                          result = register ? register()
                                   : tckn.isEmpty() || secret.isEmpty() ? "TCKN ve SMS şifresini kaydet." : Portal.login(this, tckn, secret);
                       } catch (RuntimeException e) {
                           result = "İşlem tamamlanamadı (" + e.getClass().getSimpleName() + ")";
                       }
-                      String message = result + " · " + (SystemClock.elapsedRealtime() - start) / 100 / 10.0 + " sn";
-                      new Handler(getMainLooper()).post(() -> finishJob(cfg, register, message));
+                      String outcome = result;
+                      double seconds = (SystemClock.elapsedRealtime() - start) / 100 / 10.0;
+                      main.post(() -> {
+                          finishJob(register, outcome, seconds);
+                          if (awake.isHeld()) awake.release();
+                      });
                   }).start();
-                  return START_NOT_STICKY;
+              }
+
+              private String register() {
+                  Runnable release = null;
+                  boolean locked = false;
+                  try {
+                      locked = Portal.LOCK.tryLock(20, TimeUnit.SECONDS);
+                      if (!locked) return "Başka bir Turing işlemi sürüyor. Tekrar dene.";
+                      release = Portal.hold(this);
+                      String result = Signup.run(this, cfg);
+                      Portal.log(this, "Kayıt: " + result + "\n    " + Portal.describe(this));
+                      return result;
+                  } catch (InterruptedException e) {
+                      Thread.currentThread().interrupt();
+                      return "Kayıt kesildi.";
+                  } finally {
+                      if (release != null) release.run();
+                      if (locked) Portal.LOCK.unlock();
+                  }
+              }
+
+              private void finishJob(boolean register, String result, double seconds) {
+                  busy = false;
+                  boolean sent = result.equals(Signup.SENT);
+                  boolean ok = sent || result.startsWith(Portal.DONE) || result.startsWith(Portal.ONLINE);
+                  if (loginNext) {
+                      // The SMS arrived before the registration job had ended.
+                      loginNext = false;
+                      if (register) setState(true, "ok");
+                      run(false);
+                      return;
+                  }
+                  if (register && !sent && !result.equals(Signup.UNCLEAR)) stopListening();
+                  phase = receiver != null ? WAITING_SMS : IDLE;
+                  show(sent && receiver != null ? "Kayıt gönderildi. SMS gelince giriş kendiliğinden yapılacak."
+                          : result + " · " + seconds + " sn");
+                  setState(register, ok ? "ok" : "error");
+                  if (sent) offerSms(receiver != null);
+                  rest();
+              }
+
+              /** Stays in the foreground while an SMS is expected, otherwise ends the service. */
+              private void rest() {
+                  if (busy) return;
+                  phase = receiver != null ? WAITING_SMS : IDLE;
+                  cfg.edit().putLong("tick", SystemClock.elapsedRealtime()).apply();
+                  if (receiver != null) foreground("SMS bekleniyor…");
+                  else {
+                      stopForeground(true);
+                      stopSelf();
+                  }
+              }
+
+              private void show(String message) {
+                  cfg.edit().putString("son", message).apply();
+                  Toast.makeText(this, message, Toast.LENGTH_LONG).show();
               }
 
               private Notification.Builder notification(String id, String title, int importance) {
@@ -842,37 +1427,32 @@ jobs:
                       getSystemService(NotificationManager.class).createNotificationChannel(new NotificationChannel(id, title, importance));
                       builder = new Notification.Builder(this, id);
                   } else builder = new Notification.Builder(this);
-                  return builder.setSmallIcon(R.drawable.signal);
+                  return builder.setSmallIcon(R.drawable.signal).setColor(0xffce202b);
               }
 
-              private void offerSms() {
+              private void offerSms(boolean automatic) {
                   int flags = PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= 31 ? PendingIntent.FLAG_MUTABLE : 0);
                   RemoteInput input = new RemoteInput.Builder(SMS).setLabel("SMS şifresi").build();
                   Notification.Action action = new Notification.Action.Builder(
-                          android.graphics.drawable.Icon.createWithResource(this, R.drawable.ic_launcher),
+                          android.graphics.drawable.Icon.createWithResource(this, R.drawable.signal),
                           "Şifreyi gir ve bağlan", tap(this, "com.turing.login.SMS", flags)).addRemoteInput(input).build();
                   getSystemService(NotificationManager.class).notify(2, notification("sms", "Turing SMS girişi", NotificationManager.IMPORTANCE_HIGH)
-                          .setContentTitle("Turing kayıt isteği gönderildi").setVisibility(Notification.VISIBILITY_PRIVATE)
-                          .setContentText("SMS geldiğinde şifreyi gir. Giriş hemen başlar.").addAction(action).build());
+                          .setContentTitle("Turing kaydı gönderildi").setVisibility(Notification.VISIBILITY_PRIVATE)
+                          .setContentText(automatic ? "SMS gelince giriş kendiliğinden yapılacak." : "SMS geldiğinde şifreyi gir. Giriş hemen başlar.")
+                          .addAction(action).build());
               }
 
-              private void setState(SharedPreferences cfg, boolean register, String state) {
+              private void setState(boolean register, String state) {
                   cfg.edit().putString(register ? "register_state" : "state", state).apply();
                   android.appwidget.AppWidgetManager manager = android.appwidget.AppWidgetManager.getInstance(this);
                   if (register) new RegisterWidget().onUpdate(this, manager, manager.getAppWidgetIds(new ComponentName(this, RegisterWidget.class)));
                   else new LoginWidget().onUpdate(this, manager, manager.getAppWidgetIds(new ComponentName(this, LoginWidget.class)));
               }
 
-              private void finishJob(SharedPreferences cfg, boolean register, String result) {
-                  cfg.edit().putString("son", result).apply();
-                  Toast.makeText(this, result, Toast.LENGTH_LONG).show();
-                  boolean sent = result.startsWith(Signup.SENT);
-                  boolean ok = sent || result.startsWith("Giriş yapıldı") || result.startsWith("Wi-Fi internete bağlı");
-                  setState(cfg, register, ok ? "ok" : "error");
-                  if (sent) offerSms();
-                  busy = false;
-                  stopForeground(true);
-                  stopSelf();
+              @Override public void onDestroy() {
+                  stopListening();
+                  phase = IDLE;
+                  super.onDestroy();
               }
           }
           EOF
@@ -937,6 +1517,8 @@ jobs:
               private TextView status;
               private boolean bound;
               private boolean closed;
+              private volatile boolean submitted;
+              private Runnable release = () -> { };
 
               public void onCreate(Bundle state) {
                   super.onCreate(state);
@@ -945,24 +1527,21 @@ jobs:
                   root.setOrientation(LinearLayout.VERTICAL);
                   status = new TextView(this);
                   status.setText("Turing kayıt formu aranıyor…");
+                  int pad = Math.round(16 * getResources().getDisplayMetrics().density);
+                  status.setPadding(pad, pad, pad, pad);
+                  status.setTextSize(15);
+                  status.setTextColor(0xff232327);
                   root.addView(status);
                   setContentView(root);
-                  if (!Portal.hasSsidPermission(this)) {
-                      requestPermissions(new String[]{android.Manifest.permission.ACCESS_FINE_LOCATION,
-                              android.Manifest.permission.ACCESS_COARSE_LOCATION}, 2);
-                  } else connect();
-              }
-              public void onRequestPermissionsResult(int code, String[] names, int[] results) {
-                  super.onRequestPermissionsResult(code, names, results);
-                  if (Portal.hasSsidPermission(this)) connect();
-                  else status.setText("Kayıt için Turing ağ adını doğrulayacak kesin konum izni gerekiyor.");
+                  release = Portal.hold(this);
+                  connect();
               }
               private void connect() {
                   new Thread(() -> {
                       try {
                           Network n = Portal.awaitWifi(this);
                           if (n == null || !Portal.onTuring(this)) {
-                              runOnUiThread(() -> status.setText("Turing ağına bağlan ve cihaz konumunu aç."));
+                              runOnUiThread(() -> status.setText("Önce Turing ağına bağlan."));
                               return;
                           }
                           String magic = Portal.findPortalMagic(n);
@@ -998,10 +1577,24 @@ jobs:
                           return !allowed(req.getUrl());
                       }
                       public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest req) {
-                          if (allowed(req.getUrl())) return null;
+                          if (allowed(req.getUrl())) {
+                              if (req.isForMainFrame() && "POST".equals(req.getMethod())
+                                      && "/login_link_process".equals(req.getUrl().getPath())) {
+                                  submitted = true;
+                                  LoginService.send(RegisterActivity.this, LoginService.LISTEN);
+                              }
+                              return null;
+                          }
                           return new WebResourceResponse("text/plain", "UTF-8", new ByteArrayInputStream(new byte[0]));
                       }
+                      public void onReceivedHttpError(WebView view, WebResourceRequest req, WebResourceResponse res) {
+                          if (req.isForMainFrame()) submitFailed();
+                      }
+                      public void onReceivedError(WebView view, WebResourceRequest req, WebResourceError error) {
+                          if (req.isForMainFrame()) submitFailed();
+                      }
                       public void onPageFinished(WebView view, String url) {
+                          if (submitted) checkSubmitted(view);
                           if (!allowed(Uri.parse(url)) || !wifi.equals(Portal.findWifi(RegisterActivity.this))
                                   || !Portal.onTuring(RegisterActivity.this)) return;
                           try (java.util.Scanner sc = new java.util.Scanner(getAssets().open("register.js"), "UTF-8")) {
@@ -1017,6 +1610,29 @@ jobs:
                       if (allowed(Uri.parse(url))) showPdf(url);
                   });
                   web.loadUrl(start);
+              }
+              private void submitFailed() {
+                  if (!submitted) return;
+                  submitted = false;
+                  status.setText("Kayıt sonucu belirsiz. Tekrar denemeden önce SMS’i kontrol et.");
+              }
+              /** The portal shows the form again when it refuses the registration; any other page means it was accepted. */
+              private void checkSubmitted(WebView view) {
+                  view.evaluateJavascript("(function(){if(document.getElementById('signupForm'))return 'form';"
+                          + "return /başarısız|hatalı|geçersiz|failed/i.test(document.body?document.body.innerText:'')?'error':'ok'})()", answer -> {
+                      if (closed || !submitted || isFinishing()) return;
+                      submitted = false;
+                      if (!"\"ok\"".equals(answer)) {
+                          status.setText("Portal kaydı kabul etmemiş olabilir. Sayfadaki mesajı kontrol et.");
+                          return;
+                      }
+                      String message = LoginService.readsSms(this) ? "Kayıt gönderildi. SMS gelince giriş kendiliğinden yapılacak." : Signup.SENT;
+                      getSharedPreferences("cfg", MODE_PRIVATE).edit().putString("son", message).apply();
+                      LoginService.send(this, LoginService.SENT);
+                      Toast.makeText(this, message, Toast.LENGTH_LONG).show();
+                      setResult(RESULT_OK);
+                      finish();
+                  });
               }
               private void showPdf(String url) {
                   new Thread(() -> {
@@ -1080,6 +1696,7 @@ jobs:
                   closed = true;
                   if (web != null) { web.stopLoading(); web.destroy(); }
                   if (bound) manager.bindProcessToNetwork(null);
+                  release.run();
                   super.onDestroy();
               }
           }
@@ -1087,31 +1704,40 @@ jobs:
 
           cat > app/src/main/res/drawable/login_success.xml <<'EOF'
           <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="44dp" android:height="44dp" android:viewportWidth="48" android:viewportHeight="48">
-              <path android:fillColor="#194DA9" android:pathData="M24,2a22,22 0,1 0,0 44a22,22 0,1 0,0 -44"/>
-              <path android:fillColor="@android:color/transparent" android:strokeColor="#FFFFFF" android:strokeWidth="2.8" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M10,19q14,-13 28,0 M15,25q9,-9 18,0 M20,31q4,-4 8,0"/>
-              <path android:fillColor="#9FE8FF" android:pathData="M24,33a2,2 0,1 0,0 4a2,2 0,1 0,0 -4"/>
-              <path android:fillColor="#007C63" android:strokeColor="#FFFFFF" android:strokeWidth="1.4" android:pathData="M35,25a10,10 0,1 0,0 20a10,10 0,1 0,0 -20"/>
-              <path android:fillColor="@android:color/transparent" android:strokeColor="#FFFFFF" android:strokeLineCap="round" android:strokeLineJoin="round" android:strokeWidth="2.4" android:pathData="M31,35l3,3l6,-7"/>
+              <path android:fillColor="#CE202B" android:pathData="M14,2h20a12,12 0,0 1,12 12v20a12,12 0,0 1,-12 12h-20a12,12 0,0 1,-12 -12v-20a12,12 0,0 1,12 -12z"/>
+              <path android:fillColor="@android:color/transparent" android:strokeColor="#FFFFFF" android:strokeWidth="2.8" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M20.46,21.46 A5,5 0 0 1 27.54,21.46"/>
+              <path android:fillColor="@android:color/transparent" android:strokeColor="#FFFFFF" android:strokeWidth="2.8" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M16.79,17.79 A10.2,10.2 0 0 1 31.21,17.79"/>
+              <path android:fillColor="@android:color/transparent" android:strokeColor="#FFFFFF" android:strokeWidth="2.8" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M13.11,14.11 A15.4,15.4 0 0 1 34.89,14.11"/>
+              <path android:fillColor="#FFFFFF" android:pathData="M22.6,27 L25.4,27 L32,40 L16,40 Z"/>
+              <path android:fillColor="#CE202B" android:pathData="M23.6,30.5 L24.4,30.5 L24.8,34 L23.2,34 Z M23,36.5 L25,36.5 L25.4,40 L22.6,40 Z"/>
+              <path android:fillColor="#16805A" android:strokeColor="#FFFFFF" android:strokeWidth="1.6" android:pathData="M36,26a10,10 0,1 0,0 20a10,10 0,1 0,0 -20"/>
+              <path android:fillColor="@android:color/transparent" android:strokeColor="#FFFFFF" android:strokeWidth="2.5" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M32,36l3,3l6,-7"/>
           </vector>
           EOF
 
           cat > app/src/main/res/drawable/login_pending.xml <<'EOF'
           <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="44dp" android:height="44dp" android:viewportWidth="48" android:viewportHeight="48">
-              <path android:fillColor="#194DA9" android:pathData="M24,2a22,22 0,1 0,0 44a22,22 0,1 0,0 -44"/>
-              <path android:fillColor="@android:color/transparent" android:strokeColor="#FFFFFF" android:strokeWidth="2.8" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M10,19q14,-13 28,0 M15,25q9,-9 18,0 M20,31q4,-4 8,0"/>
-              <path android:fillColor="#9FE8FF" android:pathData="M24,33a2,2 0,1 0,0 4a2,2 0,1 0,0 -4"/>
-              <path android:fillColor="#886121" android:strokeColor="#FFFFFF" android:strokeWidth="1.4" android:pathData="M35,25a10,10 0,1 0,0 20a10,10 0,1 0,0 -20"/>
-              <path android:fillColor="@android:color/transparent" android:strokeColor="#FFFFFF" android:strokeLineCap="round" android:strokeLineJoin="round" android:strokeWidth="2.4" android:pathData="M35,30v5l3,2"/>
+              <path android:fillColor="#CE202B" android:pathData="M14,2h20a12,12 0,0 1,12 12v20a12,12 0,0 1,-12 12h-20a12,12 0,0 1,-12 -12v-20a12,12 0,0 1,12 -12z"/>
+              <path android:fillColor="@android:color/transparent" android:strokeColor="#FFFFFF" android:strokeWidth="2.8" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M20.46,21.46 A5,5 0 0 1 27.54,21.46"/>
+              <path android:fillColor="@android:color/transparent" android:strokeColor="#FFFFFF" android:strokeWidth="2.8" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M16.79,17.79 A10.2,10.2 0 0 1 31.21,17.79"/>
+              <path android:fillColor="@android:color/transparent" android:strokeColor="#FFFFFF" android:strokeWidth="2.8" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M13.11,14.11 A15.4,15.4 0 0 1 34.89,14.11"/>
+              <path android:fillColor="#FFFFFF" android:pathData="M22.6,27 L25.4,27 L32,40 L16,40 Z"/>
+              <path android:fillColor="#CE202B" android:pathData="M23.6,30.5 L24.4,30.5 L24.8,34 L23.2,34 Z M23,36.5 L25,36.5 L25.4,40 L22.6,40 Z"/>
+              <path android:fillColor="#A66A00" android:strokeColor="#FFFFFF" android:strokeWidth="1.6" android:pathData="M36,26a10,10 0,1 0,0 20a10,10 0,1 0,0 -20"/>
+              <path android:fillColor="@android:color/transparent" android:strokeColor="#FFFFFF" android:strokeWidth="2.5" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M36,31v5l3,2"/>
           </vector>
           EOF
 
           cat > app/src/main/res/drawable/login_error.xml <<'EOF'
           <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="44dp" android:height="44dp" android:viewportWidth="48" android:viewportHeight="48">
-              <path android:fillColor="#194DA9" android:pathData="M24,2a22,22 0,1 0,0 44a22,22 0,1 0,0 -44"/>
-              <path android:fillColor="@android:color/transparent" android:strokeColor="#FFFFFF" android:strokeWidth="2.8" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M10,19q14,-13 28,0 M15,25q9,-9 18,0 M20,31q4,-4 8,0"/>
-              <path android:fillColor="#9FE8FF" android:pathData="M24,33a2,2 0,1 0,0 4a2,2 0,1 0,0 -4"/>
-              <path android:fillColor="#B8492F" android:strokeColor="#FFFFFF" android:strokeWidth="1.4" android:pathData="M35,25a10,10 0,1 0,0 20a10,10 0,1 0,0 -20"/>
-              <path android:fillColor="@android:color/transparent" android:strokeColor="#FFFFFF" android:strokeLineCap="round" android:strokeLineJoin="round" android:strokeWidth="2.4" android:pathData="M35,30v5 M35,38v0.1"/>
+              <path android:fillColor="#CE202B" android:pathData="M14,2h20a12,12 0,0 1,12 12v20a12,12 0,0 1,-12 12h-20a12,12 0,0 1,-12 -12v-20a12,12 0,0 1,12 -12z"/>
+              <path android:fillColor="@android:color/transparent" android:strokeColor="#FFFFFF" android:strokeWidth="2.8" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M20.46,21.46 A5,5 0 0 1 27.54,21.46"/>
+              <path android:fillColor="@android:color/transparent" android:strokeColor="#FFFFFF" android:strokeWidth="2.8" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M16.79,17.79 A10.2,10.2 0 0 1 31.21,17.79"/>
+              <path android:fillColor="@android:color/transparent" android:strokeColor="#FFFFFF" android:strokeWidth="2.8" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M13.11,14.11 A15.4,15.4 0 0 1 34.89,14.11"/>
+              <path android:fillColor="#FFFFFF" android:pathData="M22.6,27 L25.4,27 L32,40 L16,40 Z"/>
+              <path android:fillColor="#CE202B" android:pathData="M23.6,30.5 L24.4,30.5 L24.8,34 L23.2,34 Z M23,36.5 L25,36.5 L25.4,40 L22.6,40 Z"/>
+              <path android:fillColor="#5B0A10" android:strokeColor="#FFFFFF" android:strokeWidth="1.6" android:pathData="M36,26a10,10 0,1 0,0 20a10,10 0,1 0,0 -20"/>
+              <path android:fillColor="@android:color/transparent" android:strokeColor="#FFFFFF" android:strokeWidth="2.5" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M36,31v5 M36,40v0.1"/>
           </vector>
           EOF
 
@@ -1132,6 +1758,7 @@ jobs:
               static final String AUTH = "http://172.34.0.1:1000/fgtauth?";
               static final String HOST = "192.168.1.20";
               static final String SENT = "Kayıt isteği gönderildi. Gelen SMS şifresini gir.";
+              static final String UNCLEAR = "Kayıt sonucu belirsiz. Tekrar denemeden önce SMS’i kontrol et.";
               private final Network wifi;
               private final CookieManager cookies = new CookieManager();
 
@@ -1173,7 +1800,7 @@ jobs:
                       Network wifi = Portal.awaitWifi(context);
                       if (wifi == null || !Portal.onTuring(context)) return "Turing Wi-Fi ağı doğrulanamadı.";
                       String magic = Portal.findPortalMagic(wifi);
-                      if (magic == null) return "Kayıt portalı bulunamadı. Oturum açık olabilir.";
+                      if (magic == null) return "Kayıt portalı bulunamadı. Oturum zaten açık olabilir.";
                       Signup flow = new Signup(wifi);
                       stage = "Kayıt sayfası";
                       Portal.Response gateway = Portal.request(wifi, AUTH + magic, null, flow.cookies, null);
@@ -1230,7 +1857,7 @@ jobs:
                       Thread.currentThread().interrupt();
                       return "Kayıt kesildi.";
                   } catch (IOException | IllegalArgumentException | SecurityException e) {
-                      return submitting ? "Kayıt sonucu belirsiz. Tekrar denemeden önce SMS’i kontrol et." : stage + " açılamadı.";
+                      return submitting ? UNCLEAR : stage + " açılamadı.";
                   }
               }
           }
@@ -1242,12 +1869,15 @@ jobs:
           import android.Manifest;
           import android.app.Activity;
           import android.content.ActivityNotFoundException;
+          import android.content.Context;
           import android.content.Intent;
+          import android.graphics.Color;
+          import android.graphics.drawable.GradientDrawable;
           import android.net.ConnectivityManager;
           import android.net.LinkProperties;
           import android.net.Network;
           import android.net.NetworkCapabilities;
-          import android.net.NetworkRequest;
+          import android.net.wifi.ScanResult;
           import android.net.wifi.WifiConfiguration;
           import android.net.wifi.WifiManager;
           import android.net.wifi.WifiNetworkSuggestion;
@@ -1256,51 +1886,35 @@ jobs:
           import android.os.Handler;
           import android.os.Looper;
           import android.provider.Settings;
+          import android.view.Gravity;
+          import android.widget.FrameLayout;
+          import android.widget.TextView;
           import android.widget.Toast;
           import java.util.ArrayList;
 
+          /** Invisible step behind the widgets: makes sure the phone is on Turing, then starts the job. */
           public class JoinActivity extends Activity {
               private static final int ADD = 10, PICK = 11, LOCATION = 12;
+              private static final long JOIN_WAIT = 10_000;
               private final Handler handler = new Handler(Looper.getMainLooper());
               private ConnectivityManager connectivity;
-              private boolean listening, resumed, started;
+              private boolean listening, resumed, started, joining;
               private int pending;
-              private final Runnable afterAdd = () -> {
-                  if (!dispatch()) openPicker();
+              private Runnable release = () -> { };
+
+              private final ConnectivityManager.NetworkCallback listener = new ConnectivityManager.NetworkCallback() {
+                  @Override public void onCapabilitiesChanged(Network n, NetworkCapabilities caps) { handler.post(() -> dispatch()); }
+                  @Override public void onLinkPropertiesChanged(Network n, LinkProperties links) { handler.post(() -> dispatch()); }
               };
-              private final Runnable afterPicker = () -> {
-                  if (!dispatch()) end("Turing bağlantısı kurulmadı. Wi-Fi ayarından ağı seç.");
-              };
-
-              private ConnectivityManager.NetworkCallback listener;
-
-              private void networkChanged(Network network, NetworkCapabilities caps) {
-                  if (android.os.Build.VERSION.SDK_INT >= 31) Portal.rememberWifi(network, caps);
-                  handler.post(() -> dispatch());
-              }
-
-              private ConnectivityManager.NetworkCallback callback() {
-                  if (Build.VERSION.SDK_INT >= 31) {
-                      return new ConnectivityManager.NetworkCallback(ConnectivityManager.NetworkCallback.FLAG_INCLUDE_LOCATION_INFO) {
-                          @Override public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) { networkChanged(network, caps); }
-                          @Override public void onLinkPropertiesChanged(Network network, LinkProperties links) { handler.post(() -> dispatch()); }
-                      };
-                  }
-                  return new ConnectivityManager.NetworkCallback() {
-                      @Override public void onCapabilitiesChanged(Network n, NetworkCapabilities caps) {
-                          handler.post(() -> dispatch());
-                      }
-                      @Override public void onLinkPropertiesChanged(Network n, LinkProperties links) {
-                          handler.post(() -> dispatch());
-                      }
-                  };
-              }
 
               @Override protected void onCreate(Bundle state) {
                   super.onCreate(state);
-                  setFinishOnTouchOutside(false);
                   connectivity = getSystemService(ConnectivityManager.class);
                   if (state != null) pending = state.getInt("pending");
+                  Portal.watchWifi(this);
+                  connectivity.registerNetworkCallback(Portal.wifiRequest(), listener);
+                  listening = true;
+                  release = Portal.hold(this);
               }
 
               @Override protected void onSaveInstanceState(Bundle state) {
@@ -1311,21 +1925,16 @@ jobs:
               @Override protected void onResume() {
                   super.onResume();
                   resumed = true;
-                  if (dispatch() || started || pending != 0) return;
-                  if (!Portal.hasSsidPermission(this)) {
+                  if (dispatch() || started || pending != 0 || joining) return;
+                  // Asked once. Without it the app still works, but it cannot trigger a Wi-Fi scan.
+                  if (!Portal.hasSsidPermission(this) && !getPreferences(MODE_PRIVATE).getBoolean("location_asked", false)) {
+                      getPreferences(MODE_PRIVATE).edit().putBoolean("location_asked", true).apply();
                       pending = LOCATION;
                       requestPermissions(new String[] { Manifest.permission.ACCESS_FINE_LOCATION,
                               Manifest.permission.ACCESS_COARSE_LOCATION }, LOCATION);
                       return;
                   }
-                  if (Build.VERSION.SDK_INT >= 28 && !getSystemService(android.location.LocationManager.class).isLocationEnabled()) {
-                      end("Turing Wi-Fi adını okumak için cihazın Konum ayarını aç.");
-                      return;
-                  }
-                  if (!listening) {
-                      ensureListener();
-                      handler.postDelayed(() -> { if (!dispatch() && !started) listenAndJoin(); }, 350);
-                  }
+                  join();
               }
 
               @Override protected void onPause() {
@@ -1333,74 +1942,149 @@ jobs:
                   super.onPause();
               }
 
+              @Override protected void onStop() {
+                  super.onStop();
+                  // The user went elsewhere while waiting; do not open anything over it later.
+                  if (joining && pending == 0 && !started) finish();
+              }
+
               @Override public void onRequestPermissionsResult(int code, String[] names, int[] results) {
                   super.onRequestPermissionsResult(code, names, results);
                   if (code != LOCATION) return;
                   pending = 0;
-                  if (!Portal.hasSsidPermission(this)) end("Turing ağ adını okumak için kesin konum izni gerekiyor.");
-                  else if (resumed && !dispatch()) listenAndJoin();
+                  Portal.watchWifi(this);
+                  if (resumed && !dispatch()) join();
               }
 
-              private void listenAndJoin() {
-                  ensureListener();
-                  WifiNetworkSuggestion suggestion = buildSuggestion();
-                  if (suggestion != null && !getPreferences(MODE_PRIVATE).getBoolean("turing_added", false)) {
-                      ArrayList<WifiNetworkSuggestion> networks = new ArrayList<>();
-                      networks.add(suggestion);
-                      Intent add = new Intent(Settings.ACTION_WIFI_ADD_NETWORKS)
-                              .putParcelableArrayListExtra(Settings.EXTRA_WIFI_NETWORK_LIST, networks);
-                      if (launch(add, ADD)) return;
+              /** Lets Android connect by itself first; asks the user only when that does not happen. */
+              private void join() {
+                  if (joining || started || isFinishing()) return;
+                  joining = true;
+                  if (!wifi(this).isWifiEnabled()) {
+                      Toast.makeText(this, "Wi-Fi kapalı. Açınca devam eder.", Toast.LENGTH_LONG).show();
+                      openPicker();
+                      return;
                   }
-                  if (Build.VERSION.SDK_INT < 29 && connectLegacy()) {
-                      handler.postDelayed(afterAdd, 4000);
-                  } else openPicker();
+                  // The address of a connection that has just been made can arrive a moment later.
+                  handler.postDelayed(() -> {
+                      if (dispatch() || started || isFinishing()) return;
+                      if (Portal.onOtherWifi(this)) {
+                          Toast.makeText(this, "Telefon başka bir Wi-Fi ağında. Turing’i seç.", Toast.LENGTH_LONG).show();
+                          openPicker();
+                          return;
+                      }
+                      showCard();
+                      if (Build.VERSION.SDK_INT < 29) connectLegacy();
+                      suggest(this);
+                      scan();
+                      handler.postDelayed(this::scan, 5000);
+                      handler.postDelayed(this::askUser, JOIN_WAIT);
+                  }, 400);
               }
 
-              private WifiNetworkSuggestion buildSuggestion() {
-                  if (Build.VERSION.SDK_INT < 30) return null;
-                  WifiManager manager = getApplicationContext().getSystemService(WifiManager.class);
-                  boolean open = false, owe = false;
-                  for (android.net.wifi.ScanResult scan : manager.getScanResults()) {
-                      if (!"Turing".equals(scan.SSID)) continue;
-                      String security = scan.capabilities;
-                      if (security.contains("PSK") || security.contains("SAE") || security.contains("EAP")
-                              || security.contains("WEP") || security.contains("WAPI") || security.contains("DPP")) return null;
-                      if (security.contains("OWE")) owe = true;
-                      else if ("[ESS]".equals(security)) open = true;
+              private static WifiManager wifi(Context context) {
+                  return context.getApplicationContext().getSystemService(WifiManager.class);
+              }
+
+              /** Android picks a saved or suggested network whenever fresh scan results arrive. */
+              @SuppressWarnings("deprecation")
+              private void scan() {
+                  if (started || isFinishing()) return;
+                  try { wifi(this).startScan(); } catch (SecurityException ignored) { }
+              }
+
+              /**
+               * Offers Turing to Android as a network to join automatically. The user approves this once.
+               * Returns the security seen in the scan: open, owe, locked or unknown.
+               */
+              @SuppressWarnings("deprecation")
+              static String suggest(Context context) {
+                  String security = security(context);
+                  if (Build.VERSION.SDK_INT < 29 || security.equals("locked")) {
+                      Portal.log(context, "Ağ güvenliği: " + security);
+                      return security;
                   }
-                  if (owe && !manager.isEnhancedOpenSupported()) owe = false;
-                  if (!owe && !open) return null;
+                  ArrayList<WifiNetworkSuggestion> list = new ArrayList<>();
+                  if (!security.equals("owe")) list.add(suggestion(false));
+                  if (!security.equals("open") && wifi(context).isEnhancedOpenSupported()) list.add(suggestion(true));
+                  String status;
+                  try {
+                      status = String.valueOf(wifi(context).addNetworkSuggestions(list));
+                  } catch (RuntimeException e) {
+                      status = e.getClass().getSimpleName();
+                  }
+                  Portal.log(context, "Ağ güvenliği: " + security + ", öneri sonucu: " + status);
+                  return security;
+              }
+
+              private static WifiNetworkSuggestion suggestion(boolean owe) {
                   return new WifiNetworkSuggestion.Builder().setSsid("Turing").setIsEnhancedOpen(owe).build();
               }
 
-              private void ensureListener() {
-                  Portal.watchWifi(this);
-                  if (listening) return;
-                  NetworkRequest wifi = new NetworkRequest.Builder()
-                          .addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build();
-                  listener = callback();
-                  connectivity.registerNetworkCallback(wifi, listener);
-                  listening = true;
+              @SuppressWarnings("deprecation")
+              private static String security(Context context) {
+                  String found = "unknown";
+                  try {
+                      for (ScanResult scan : wifi(context).getScanResults()) {
+                          if (!"Turing".equals(scan.SSID)) continue;
+                          if (scan.capabilities.matches(".*(PSK|SAE|EAP|WEP|WAPI|DPP).*")) return "locked";
+                          if (scan.capabilities.contains("OWE")) found = "owe";
+                          else if (!found.equals("owe")) found = "open";
+                      }
+                  } catch (SecurityException ignored) { }
+                  return found;
+              }
+
+              private void showCard() {
+                  float dp = getResources().getDisplayMetrics().density;
+                  TextView card = new TextView(this);
+                  card.setText("Turing’e bağlanılıyor…\nAğı elle seçmek için dokun");
+                  card.setTextColor(Color.WHITE);
+                  card.setTextSize(15);
+                  card.setGravity(Gravity.CENTER);
+                  int pad = Math.round(18 * dp);
+                  card.setPadding(pad, pad, pad, pad);
+                  GradientDrawable shape = new GradientDrawable();
+                  shape.setColor(0xff122942);
+                  shape.setCornerRadius(20 * dp);
+                  card.setBackground(shape);
+                  card.setOnClickListener(v -> openPicker());
+                  FrameLayout root = new FrameLayout(this);
+                  FrameLayout.LayoutParams place = new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+                  place.bottomMargin = Math.round(96 * dp);
+                  root.addView(card, place);
+                  setContentView(root);
+              }
+
+              private void askUser() {
+                  if (dispatch() || started || isFinishing() || pending != 0) return;
+                  if (!resumed) { finish(); return; }
+                  Portal.log(this, "Android Turing’e kendisi bağlanmadı. " + Portal.describe(this));
+                  String security = security(this);
+                  if (Build.VERSION.SDK_INT >= 30 && (security.equals("open") || security.equals("owe"))
+                          && !getPreferences(MODE_PRIVATE).getBoolean("turing_added", false)) {
+                      ArrayList<WifiNetworkSuggestion> networks = new ArrayList<>();
+                      networks.add(suggestion(security.equals("owe")));
+                      if (launch(new Intent(Settings.ACTION_WIFI_ADD_NETWORKS)
+                              .putParcelableArrayListExtra(Settings.EXTRA_WIFI_NETWORK_LIST, networks), ADD)) return;
+                  }
+                  openPicker();
               }
 
               @SuppressWarnings("deprecation")
-              private boolean connectLegacy() {
-                  WifiManager manager = getApplicationContext().getSystemService(WifiManager.class);
-                  if (!manager.isWifiEnabled()) return false;
+              private void connectLegacy() {
                   try {
-                      java.util.List<WifiConfiguration> saved = manager.getConfiguredNetworks();
-                      if (saved == null) return false;
+                      java.util.List<WifiConfiguration> saved = wifi(this).getConfiguredNetworks();
+                      if (saved == null) return;
                       for (WifiConfiguration config : saved) {
-                          if ("\"Turing\"".equals(config.SSID)) return manager.enableNetwork(config.networkId, true);
+                          if ("\"Turing\"".equals(config.SSID)) wifi(this).enableNetwork(config.networkId, true);
                       }
-                  } catch (SecurityException ignored) {
-                      // Use Android's Wi-Fi selector if the saved network is inaccessible.
-                  }
-                  return false;
+                  } catch (SecurityException ignored) { }
               }
 
               private void openPicker() {
-                  if (started || isFinishing()) return;
+                  if (started || isFinishing() || pending != 0) return;
+                  handler.removeCallbacksAndMessages(null);
                   if (Build.VERSION.SDK_INT >= 29 && launch(new Intent(Settings.Panel.ACTION_WIFI), PICK)) return;
                   if (!launch(new Intent(Settings.ACTION_WIFI_SETTINGS), PICK)) end("Android Wi-Fi ayarları açılamadı.");
               }
@@ -1420,22 +2104,14 @@ jobs:
                   super.onActivityResult(code, result, data);
                   pending = 0;
                   if (started || isFinishing()) return;
-                  ensureListener();
+                  joining = true;
                   if (code == ADD) {
-                      if (result == RESULT_OK) {
-                          getPreferences(MODE_PRIVATE).edit().putBoolean("turing_added", true).apply();
-                          ArrayList<Integer> results = data == null ? null
-                                  : data.getIntegerArrayListExtra(Settings.EXTRA_WIFI_NETWORK_RESULT_LIST);
-                          if (results != null && !results.contains(Settings.ADD_WIFI_RESULT_SUCCESS)) {
-                              if (resumed) {
-                                  if (!dispatch()) openPicker();
-                              } else handler.postDelayed(afterAdd, 350);
-                          } else handler.postDelayed(afterAdd, 4500);
-                      } else {
-                          end("Turing ekleme onayı verilmedi.");
-                      }
+                      if (result == RESULT_OK) getPreferences(MODE_PRIVATE).edit().putBoolean("turing_added", true).apply();
+                      handler.postDelayed(() -> { if (!dispatch()) openPicker(); }, result == RESULT_OK ? 5000 : 0);
                   } else if (code == PICK) {
-                      handler.postDelayed(afterPicker, 3500);
+                      handler.postDelayed(() -> {
+                          if (!dispatch() && !started) end("Turing bağlantısı kurulmadı. Wi-Fi ayarından ağı seç.");
+                      }, 5000);
                   }
               }
 
@@ -1462,6 +2138,7 @@ jobs:
               @Override protected void onDestroy() {
                   handler.removeCallbacksAndMessages(null);
                   if (listening) connectivity.unregisterNetworkCallback(listener);
+                  release.run();
                   super.onDestroy();
               }
           }
@@ -1474,62 +2151,115 @@ jobs:
           import android.content.*;
           import android.net.*;
           import android.os.*;
-          import java.util.HashSet;
-          import java.util.Set;
           import java.util.concurrent.*;
 
           public class MonitorService extends Service {
-              private static final String CHANNEL = "monitor";
+              private static final String CHANNEL = "monitor", WAITING = "Turing bağlantısı izleniyor";
+              private static final long INTERVAL = 5 * 60_000L, MIN_GAP = 10_000L;
               private final Handler main = new Handler(Looper.getMainLooper());
               private final ExecutorService worker = Executors.newSingleThreadExecutor();
-              private final Set<Network> attempted = new HashSet<>();
+              private final Runnable task = this::check;
+              // Not a wake-up alarm: while the phone sleeps this waits until something else wakes it.
+              private final AlarmManager.OnAlarmListener alarm = () -> kick(0);
               private ConnectivityManager cm;
               private SharedPreferences cfg;
-              private boolean listening;
+              private Runnable release = () -> { };
+              private String shown = "";
+              private boolean listening, running;
+              private int failures;
+              private long notBefore;
               private volatile boolean stopped;
 
               private final ConnectivityManager.NetworkCallback callback = new ConnectivityManager.NetworkCallback() {
+                  private final java.util.Map<Network, Boolean> portal = new java.util.HashMap<>();
                   @Override public void onCapabilitiesChanged(Network n, NetworkCapabilities caps) {
-                      main.post(() -> {
-                          if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) attempted.remove(n);
-                          if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)) {
-                              check(n);
-                              if (!attempted.contains(n)) main.postDelayed(() -> check(n), 800);
-                          }
-                      });
+                      // Also called for every signal strength change, so only a new portal request counts.
+                      boolean now = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL);
+                      Boolean before = portal.put(n, now);
+                      if (now && !Boolean.TRUE.equals(before)) main.post(() -> kick(0));
                   }
-                  @Override public void onLinkPropertiesChanged(Network n, LinkProperties links) {
-                      main.post(() -> check(n));
-                  }
-                  @Override public void onLost(Network n) { main.post(() -> attempted.remove(n)); }
+                  @Override public void onLinkPropertiesChanged(Network n, LinkProperties links) { main.post(() -> kick(500)); }
+                  @Override public void onLost(Network n) { portal.remove(n); }
               };
 
-              private boolean captive(Network n) {
-                  NetworkCapabilities caps = cm.getNetworkCapabilities(n);
-                  return caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)
-                          && !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+              private final BroadcastReceiver screen = new BroadcastReceiver() {
+                  @Override public void onReceive(Context context, Intent intent) { kick(0); }
+              };
+
+              private final SharedPreferences.OnSharedPreferenceChangeListener changes = (prefs, key) -> {
+                  if ("sifre".equals(key)) { failures = 0; kick(1000); }
+              };
+
+              /** Starts the monitor if the user has turned it on. False when Android refuses. */
+              static boolean ensure(Context context) {
+                  if (!context.getSharedPreferences("cfg", MODE_PRIVATE).getBoolean("monitor", false)) return true;
+                  Intent service = new Intent(context, MonitorService.class);
+                  try {
+                      if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(service);
+                      else context.startService(service);
+                      return true;
+                  } catch (SecurityException | IllegalStateException e) {
+                      return false;
+                  }
               }
 
-              boolean canPost(Network n, String id, String password) {
+              boolean canPost(String id, String password) {
                   return !stopped && cfg.getBoolean("monitor", false) && !cfg.getBoolean("rejected", false)
-                          && id.equals(cfg.getString("tckn", "")) && password.equals(cfg.getString("sifre", ""))
-                          && captive(n) && n.equals(Portal.readyWifi(this));
+                          && id.equals(cfg.getString("tckn", "")) && password.equals(cfg.getString("sifre", ""));
               }
 
-              private void check(Network n) {
-                  if (stopped || attempted.contains(n) || !captive(n)) return;
+              private void kick(long delay) {
+                  if (stopped) return;
+                  main.removeCallbacks(task);
+                  main.postDelayed(task, Math.max(delay, notBefore - SystemClock.elapsedRealtime()));
+              }
+
+              private void check() {
+                  if (stopped || running) return;
                   String id = cfg.getString("tckn", ""), secret = cfg.getString("sifre", "");
-                  if (!id.matches("[0-9]{11}") || secret.isEmpty() || !canPost(n, id, secret)) return;
-                  attempted.add(n);
-                  update("Oturum açılıyor…");
+                  if (!id.matches("[0-9]{11}") || secret.isEmpty()) return;
+                  if (!canPost(id, secret)) {
+                      update("SMS şifresi geçersiz. Yeni şifreyi gir.");
+                      return;
+                  }
+                  if (Portal.readyWifi(this) == null) {
+                      update(WAITING);
+                      return;
+                  }
+                  running = true;
+                  PowerManager.WakeLock awake = getSystemService(PowerManager.class)
+                          .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "turing:login");
+                  awake.acquire(45_000);
                   worker.execute(() -> {
-                      String result = Portal.login(this, id, secret, n);
-                      main.post(() -> {
-                          if (stopped) return;
-                          cfg.edit().putString("son", result).apply();
-                          update(result);
-                      });
+                      String result = null;
+                      try {
+                          result = Portal.login(this, id, secret, this);
+                      } catch (RuntimeException e) {
+                          result = "İşlem tamamlanamadı (" + e.getClass().getSimpleName() + ")";
+                      } finally {
+                          String outcome = result;
+                          main.post(() -> finished(outcome));
+                          if (awake.isHeld()) awake.release();
+                      }
                   });
+              }
+
+              private void finished(String result) {
+                  running = false;
+                  if (stopped) return;
+                  boolean ok = result == null || result.startsWith(Portal.ONLINE) || result.startsWith(Portal.DONE);
+                  failures = ok ? 0 : failures + 1;
+                  // Failed attempts are repeated after 15 s, 60 s, 4 min and then every 5 minutes.
+                  long gap = ok ? MIN_GAP : Math.min(INTERVAL, 15_000L << Math.min(10, 2 * (failures - 1)));
+                  notBefore = SystemClock.elapsedRealtime() + gap;
+                  if (result != null) {
+                      update(result);
+                      if (!result.startsWith(Portal.ONLINE)) cfg.edit().putString("son", result).apply();
+                  }
+                  if (!ok && !cfg.getBoolean("rejected", false)) kick(gap);
+                  AlarmManager alarms = getSystemService(AlarmManager.class);
+                  alarms.cancel(alarm);
+                  alarms.set(AlarmManager.ELAPSED_REALTIME, SystemClock.elapsedRealtime() + INTERVAL, "turing", alarm, main);
               }
 
               private Notification notification(String text) {
@@ -1544,6 +2274,8 @@ jobs:
               }
 
               private void update(String text) {
+                  if (text.equals(shown)) return;
+                  shown = text;
                   getSystemService(NotificationManager.class).notify(31, notification(text));
               }
 
@@ -1551,35 +2283,51 @@ jobs:
 
               @Override public int onStartCommand(Intent intent, int flags, int id) {
                   cfg = getSharedPreferences("cfg", MODE_PRIVATE);
-                  if ((intent != null && "STOP".equals(intent.getAction())) || !cfg.getBoolean("monitor", false)) {
+                  if (intent != null && "STOP".equals(intent.getAction())) {
                       stopped = true;
                       cfg.edit().putBoolean("monitor", false).apply();
                       stopSelf();
                       return START_NOT_STICKY;
                   }
-                  if (listening) return START_STICKY;
-                  cm = getSystemService(ConnectivityManager.class);
                   try {
                       if (Build.VERSION.SDK_INT >= 26) {
                           getSystemService(NotificationManager.class).createNotificationChannel(
                                   new NotificationChannel(CHANNEL, "Otomatik giriş", NotificationManager.IMPORTANCE_LOW));
                       }
-                      startForeground(31, notification("Turing oturum isteği bekleniyor"));
-                      Portal.watchWifi(this);
-                      cm.registerNetworkCallback(new NetworkRequest.Builder()
-                              .addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build(), callback);
-                      listening = true;
+                      if (shown.isEmpty()) shown = WAITING;
+                      startForeground(31, notification(shown));
                   } catch (SecurityException | IllegalStateException e) {
-                      cfg.edit().putBoolean("monitor", false).putString("son", "Konum iznini ve cihaz konumunu kontrol et.").apply();
+                      // The switch stays on: the app, a widget tap or a restart of the phone starts the service again.
+                      Portal.log(this, "Otomatik giriş servisi başlayamadı: " + e.getClass().getSimpleName());
                       stopSelf();
                       return START_NOT_STICKY;
                   }
+                  if (!cfg.getBoolean("monitor", false)) {
+                      stopSelf();
+                      return START_NOT_STICKY;
+                  }
+                  if (!listening) {
+                      cm = getSystemService(ConnectivityManager.class);
+                      release = Portal.hold(this);
+                      cm.registerNetworkCallback(Portal.wifiRequest(), callback);
+                      registerReceiver(screen, new IntentFilter(Intent.ACTION_SCREEN_ON));
+                      cfg.registerOnSharedPreferenceChangeListener(changes);
+                      listening = true;
+                      Portal.log(this, "Otomatik giriş servisi başladı");
+                  }
+                  kick(500);
                   return START_STICKY;
               }
 
               @Override public void onDestroy() {
                   stopped = true;
-                  if (listening) cm.unregisterNetworkCallback(callback);
+                  if (listening) {
+                      cm.unregisterNetworkCallback(callback);
+                      unregisterReceiver(screen);
+                      cfg.unregisterOnSharedPreferenceChangeListener(changes);
+                      getSystemService(AlarmManager.class).cancel(alarm);
+                  }
+                  release.run();
                   main.removeCallbacksAndMessages(null);
                   worker.shutdownNow();
                   super.onDestroy();
@@ -1589,42 +2337,147 @@ jobs:
 
           cat > app/src/main/res/drawable/brand.xml <<'EOF'
           <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="48dp" android:height="48dp" android:viewportWidth="108" android:viewportHeight="108">
-              <path android:fillColor="#122942" android:pathData="M54,2a52,52 0,1 0,0 104a52,52 0,1 0,0 -104"/>
-              <path android:fillColor="@android:color/transparent" android:strokeColor="#65E6C6" android:strokeWidth="5" android:strokeLineCap="round" android:pathData="M30,45 Q54,23 78,45 M38,54 Q54,39 70,54"/>
-              <path android:fillColor="@android:color/transparent" android:strokeColor="#FFFFFF" android:strokeWidth="6" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M44,65 L52,73 L66,59"/>
+              <path android:fillColor="#CE202B" android:pathData="M30,4h48a26,26 0,0 1,26 26v48a26,26 0,0 1,-26 26h-48a26,26 0,0 1,-26 -26v-48a26,26 0,0 1,26 -26z"/>
+              <path android:fillColor="@android:color/transparent" android:strokeColor="#FFFFFF" android:strokeWidth="5" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M46.93,43.93 A10,10 0 0 1 61.07,43.93"/>
+              <path android:fillColor="@android:color/transparent" android:strokeColor="#FFFFFF" android:strokeWidth="5" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M40.92,37.92 A18.5,18.5 0 0 1 67.08,37.92"/>
+              <path android:fillColor="@android:color/transparent" android:strokeColor="#FFFFFF" android:strokeWidth="5" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M34.91,31.91 A27,27 0 0 1 73.09,31.91"/>
+              <path android:fillColor="#FFFFFF" android:pathData="M51.4,53 L56.6,53 L71,84 L37,84 Z"/>
+              <path android:fillColor="#CE202B" android:pathData="M53.5,58 L54.5,58 L54.9,63 L53.1,63 Z"/>
+              <path android:fillColor="#CE202B" android:pathData="M52.9,67 L55.1,67 L55.6,73 L52.4,73 Z"/>
+              <path android:fillColor="#CE202B" android:pathData="M52.1,77 L55.9,77 L56.4,84 L51.6,84 Z"/>
           </vector>
           EOF
 
           cat > app/src/main/res/drawable/mark.xml <<'EOF'
           <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
-
-              <path android:fillColor="@android:color/transparent" android:strokeColor="#65E6C6" android:strokeWidth="5" android:strokeLineCap="round" android:pathData="M30,45 Q54,23 78,45 M38,54 Q54,39 70,54"/>
-              <path android:fillColor="@android:color/transparent" android:strokeColor="#FFFFFF" android:strokeWidth="6" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M44,65 L52,73 L66,59"/>
+              <path android:fillColor="@android:color/transparent" android:strokeColor="#FFFFFF" android:strokeWidth="5" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M46.93,43.93 A10,10 0 0 1 61.07,43.93"/>
+              <path android:fillColor="@android:color/transparent" android:strokeColor="#FFFFFF" android:strokeWidth="5" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M40.92,37.92 A18.5,18.5 0 0 1 67.08,37.92"/>
+              <path android:fillColor="@android:color/transparent" android:strokeColor="#FFFFFF" android:strokeWidth="5" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M34.91,31.91 A27,27 0 0 1 73.09,31.91"/>
+              <path android:fillColor="#FFFFFF" android:pathData="M51.4,53 L56.6,53 L71,84 L37,84 Z"/>
+              <path android:fillColor="#CE202B" android:pathData="M53.5,58 L54.5,58 L54.9,63 L53.1,63 Z"/>
+              <path android:fillColor="#CE202B" android:pathData="M52.9,67 L55.1,67 L55.6,73 L52.4,73 Z"/>
+              <path android:fillColor="#CE202B" android:pathData="M52.1,77 L55.9,77 L56.4,84 L51.6,84 Z"/>
           </vector>
           EOF
 
           cat > app/src/main/res/drawable/signal.xml <<'EOF'
-          <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="40dp" android:height="40dp" android:viewportWidth="108" android:viewportHeight="108">
-
-              <path android:fillColor="@android:color/transparent" android:strokeColor="#65E6C6" android:strokeWidth="5" android:strokeLineCap="round" android:pathData="M30,45 Q54,23 78,45 M38,54 Q54,39 70,54"/>
-              <path android:fillColor="@android:color/transparent" android:strokeColor="#FFFFFF" android:strokeWidth="6" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M44,65 L52,73 L66,59"/>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="66" android:viewportHeight="66">
+              <group android:translateX="-21" android:translateY="-21">
+                  <path android:fillColor="@android:color/transparent" android:strokeColor="#FFFFFF" android:strokeWidth="5" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M46.93,43.93 A10,10 0 0 1 61.07,43.93"/>
+                  <path android:fillColor="@android:color/transparent" android:strokeColor="#FFFFFF" android:strokeWidth="5" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M40.92,37.92 A18.5,18.5 0 0 1 67.08,37.92"/>
+                  <path android:fillColor="@android:color/transparent" android:strokeColor="#FFFFFF" android:strokeWidth="5" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M34.91,31.91 A27,27 0 0 1 73.09,31.91"/>
+                  <path android:fillColor="#FFFFFF" android:pathData="M51.4,53 L56.6,53 L71,84 L37,84 Z"/>
+              </group>
           </vector>
           EOF
 
           cat > app/src/main/res/values/colors.xml <<'EOF'
-          <resources><color name="ocean">#122942</color></resources>
+          <resources><color name="red">#CE202B</color><color name="paper">#F6F4F1</color></resources>
           EOF
 
           cat > app/src/main/res/drawable-v26/brand.xml <<'EOF'
           <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
-              <background android:drawable="@color/ocean"/>
+              <background android:drawable="@drawable/brand_bg"/>
               <foreground android:drawable="@drawable/mark"/>
+              <monochrome android:drawable="@drawable/mono"/>
           </adaptive-icon>
+          EOF
+
+          cat > app/src/main/java/com/turing/login/SmsCode.java <<'EOF'
+          package com.turing.login;
+
+          import java.util.regex.Matcher;
+          import java.util.regex.Pattern;
+
+          /** Reads the password from the portal's own SMS: "Username:12345678910 Password:2178 B002". */
+          final class SmsCode {
+              private static final Pattern FORMAT = Pattern.compile(
+                      "Username\\s*:\\s*([0-9]{11})\\s+Password\\s*:\\s*(\\S+)", Pattern.CASE_INSENSITIVE);
+
+              /** Null unless the message comes from TURING and belongs to the saved identity number. */
+              static String find(String sender, String body, String tckn) {
+                  if (sender == null || body == null || tckn == null || tckn.isEmpty()) return null;
+                  if (!sender.trim().replace('İ', 'I').replace('ı', 'i').equalsIgnoreCase("TURING")) return null;
+                  Matcher match = FORMAT.matcher(body);
+                  return match.find() && match.group(1).equals(tckn) ? match.group(2) : null;
+              }
+          }
+          EOF
+
+          cat > app/src/main/res/values/styles.xml <<'EOF'
+          <resources>
+              <style name="App" parent="@android:style/Theme.Material.Light.NoActionBar">
+                  <item name="android:colorPrimary">@color/red</item>
+                  <item name="android:colorAccent">@color/red</item>
+                  <item name="android:windowBackground">@color/paper</item>
+                  <item name="android:statusBarColor">@color/paper</item>
+                  <item name="android:windowLightStatusBar">true</item>
+              </style>
+          </resources>
+          EOF
+
+          cat > app/src/main/res/drawable/brand_bg.xml <<'EOF'
+          <shape xmlns:android="http://schemas.android.com/apk/res/android">
+              <gradient android:angle="270" android:startColor="#DE2C37" android:endColor="#AE1420"/>
+          </shape>
+          EOF
+
+          cat > app/src/main/res/drawable/mono.xml <<'EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+              <path android:fillColor="@android:color/transparent" android:strokeColor="#FFFFFF" android:strokeWidth="5" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M46.93,43.93 A10,10 0 0 1 61.07,43.93"/>
+              <path android:fillColor="@android:color/transparent" android:strokeColor="#FFFFFF" android:strokeWidth="5" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M40.92,37.92 A18.5,18.5 0 0 1 67.08,37.92"/>
+              <path android:fillColor="@android:color/transparent" android:strokeColor="#FFFFFF" android:strokeWidth="5" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M34.91,31.91 A27,27 0 0 1 73.09,31.91"/>
+              <path android:fillColor="#FFFFFF" android:pathData="M51.4,53 L56.6,53 L71,84 L37,84 Z"/>
+          </vector>
+          EOF
+
+          cat > app/src/main/res/drawable/register_error.xml <<'EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="44dp" android:height="44dp" android:viewportWidth="48" android:viewportHeight="48">
+              <path android:fillColor="#232327" android:pathData="M14,2h20a12,12 0,0 1,12 12v20a12,12 0,0 1,-12 12h-20a12,12 0,0 1,-12 -12v-20a12,12 0,0 1,12 -12z"/>
+              <path android:fillColor="#FFFFFF" android:pathData="M20,11a6,6 0,1 0,0 12a6,6 0,1 0,0 -12"/>
+              <path android:fillColor="#FFFFFF" android:pathData="M8.5,37c0,-7 5,-11 11.5,-11s11.5,4 11.5,11z"/>
+              <path android:fillColor="@android:color/transparent" android:strokeColor="#FF6B70" android:strokeWidth="3" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M36,14v10 M31,19h10"/>
+              <path android:fillColor="#5B0A10" android:strokeColor="#FFFFFF" android:strokeWidth="1.6" android:pathData="M36,26a10,10 0,1 0,0 20a10,10 0,1 0,0 -20"/>
+              <path android:fillColor="@android:color/transparent" android:strokeColor="#FFFFFF" android:strokeWidth="2.5" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M36,31v5 M36,40v0.1"/>
+          </vector>
+          EOF
+
+          cat > app/src/main/res/drawable/register_pending.xml <<'EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="44dp" android:height="44dp" android:viewportWidth="48" android:viewportHeight="48">
+              <path android:fillColor="#232327" android:pathData="M14,2h20a12,12 0,0 1,12 12v20a12,12 0,0 1,-12 12h-20a12,12 0,0 1,-12 -12v-20a12,12 0,0 1,12 -12z"/>
+              <path android:fillColor="#FFFFFF" android:pathData="M20,11a6,6 0,1 0,0 12a6,6 0,1 0,0 -12"/>
+              <path android:fillColor="#FFFFFF" android:pathData="M8.5,37c0,-7 5,-11 11.5,-11s11.5,4 11.5,11z"/>
+              <path android:fillColor="@android:color/transparent" android:strokeColor="#FF6B70" android:strokeWidth="3" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M36,14v10 M31,19h10"/>
+              <path android:fillColor="#A66A00" android:strokeColor="#FFFFFF" android:strokeWidth="1.6" android:pathData="M36,26a10,10 0,1 0,0 20a10,10 0,1 0,0 -20"/>
+              <path android:fillColor="@android:color/transparent" android:strokeColor="#FFFFFF" android:strokeWidth="2.5" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M36,31v5l3,2"/>
+          </vector>
+          EOF
+
+          cat > app/src/main/res/drawable/register_success.xml <<'EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="44dp" android:height="44dp" android:viewportWidth="48" android:viewportHeight="48">
+              <path android:fillColor="#232327" android:pathData="M14,2h20a12,12 0,0 1,12 12v20a12,12 0,0 1,-12 12h-20a12,12 0,0 1,-12 -12v-20a12,12 0,0 1,12 -12z"/>
+              <path android:fillColor="#FFFFFF" android:pathData="M20,11a6,6 0,1 0,0 12a6,6 0,1 0,0 -12"/>
+              <path android:fillColor="#FFFFFF" android:pathData="M8.5,37c0,-7 5,-11 11.5,-11s11.5,4 11.5,11z"/>
+              <path android:fillColor="@android:color/transparent" android:strokeColor="#FF6B70" android:strokeWidth="3" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M36,14v10 M31,19h10"/>
+              <path android:fillColor="#16805A" android:strokeColor="#FFFFFF" android:strokeWidth="1.6" android:pathData="M36,26a10,10 0,1 0,0 20a10,10 0,1 0,0 -20"/>
+              <path android:fillColor="@android:color/transparent" android:strokeColor="#FFFFFF" android:strokeWidth="2.5" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M32,36l3,3l6,-7"/>
+          </vector>
           EOF
 
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
+
+      - name: Sabit imzayı hazırla
+        env:
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+        run: |
+          if [[ -n "$SIGNING_KEY" ]]; then
+            printf '%s' "$SIGNING_KEY" | tr -d '[:space:]' | base64 -d > turing/signing.jks
+            keytool -list -keystore turing/signing.jks -storepass android -alias turing > /dev/null
+          else
+            echo "::warning::SIGNING_KEY tanımlı değil. Bu APK geçici imzayla derlendi, eski sürümün üzerine kurulamaz."
+          fi
 
       - name: APK derle
         working-directory: turing
