@@ -219,7 +219,9 @@ jobs:
               private static final byte[] GATEWAY = {(byte) 172, 34, 0, 1};
               private static final Pattern PORTAL_URL = Pattern.compile(
                       Pattern.quote(AUTH + "fgtauth?") + "([0-9a-fA-F]{16})(?=[\\s\"'<>]|$)");
-              private static final int BODY_LIMIT = 65536;
+              private static final int BODY_LIMIT = 524288;
+              // The registration pages are requested as the phone's browser would request them.
+              private static final String BROWSER = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
               /** Shared by login and registration, so the monitor never interferes with a job the user started. */
               static final ReentrantLock LOCK = new ReentrantLock();
 
@@ -428,6 +430,8 @@ jobs:
                       connection.setUseCaches(false);
                       java.net.URI uri = java.net.URI.create(url);
                       if (cookies != null) {
+                          connection.setRequestProperty("User-Agent", BROWSER);
+                          connection.setRequestProperty("Accept-Language", "tr-TR,tr;q=0.9");
                           for (java.util.Map.Entry<String, java.util.List<String>> header : cookies.get(uri, java.util.Collections.emptyMap()).entrySet()) {
                               for (String value : header.getValue()) connection.addRequestProperty(header.getKey(), value);
                           }
@@ -1468,7 +1472,7 @@ jobs:
                   if (!form) {
                       const select = document.getElementById('regselect');
                       if (select && !select.dataset.turingSelected) {
-                          const option = Array.from(select.options).find(o => /TCKN/i.test(o.text));
+                          const option = Array.from(select.options).find(o => /TCKN|T\.?\s*C\.?\s*K[iİ]ML[iİ]K/i.test(o.text) && !/yabanc/i.test(o.text));
                           if (option && select.value !== option.value) {
                               select.dataset.turingSelected = 'yes';
                               select.value = option.value;
@@ -1771,14 +1775,17 @@ jobs:
               }
 
               private Document load(URL url) throws IOException {
-                  for (int hop = 0; hop < 4; hop++) {
+                  for (int hop = 0; hop < 6; hop++) {
                       if (!portal(url)) throw new IOException("Portal address");
                       Portal.Response response = Portal.request(wifi, url.toString(), null, cookies, null);
                       if (response.status >= 300 && response.status < 400 && response.location != null) {
                           url = new URL(url, response.location);
                       } else {
                           if (response.status != 200) throw new IOException("Portal HTTP");
-                          return Jsoup.parse(response.body, url.toString());
+                          Document page = Jsoup.parse(response.body, url.toString());
+                          String next = SignupPage.redirect(page);
+                          if (next == null) return page;
+                          url = new URL(url, next);
                       }
                   }
                   throw new IOException("Portal redirects");
@@ -1812,13 +1819,19 @@ jobs:
                       }
                       if (next == null) return "Ağ geçidi kayıt sayfasına yönlendirmedi.";
                       Document landing = flow.load(new URL(new URL(AUTH), next));
-                      Element option = landing.select("#regselect option[value]").stream()
-                              .filter(o -> o.text().trim().equalsIgnoreCase("TCKN")).findFirst().orElse(null);
-                      if (option == null) return "Portalın TCKN seçeneği bulunamadı.";
-                      Document page = flow.load(new URL(new URL(landing.location()), option.attr("value")));
-                      Element form = page.selectFirst("form#signupForm[method=post]");
+                      Document page = landing;
+                      if (SignupPage.form(landing) == null) {
+                          String link = SignupPage.link(landing);
+                          if (link == null) {
+                              Portal.log(context, "TCKN seçeneği yok: " + SignupPage.outline(landing));
+                              return "Portalda TCKN kaydı bulunamadı. Bilgilerim → Portalı aç ile kaydol.";
+                          }
+                          page = flow.load(new URL(new URL(landing.location()), link));
+                      }
+                      Element form = SignupPage.form(page);
                       if (form == null || form.selectFirst("input[name=token][value]:not([value=''])") == null
                               || form.selectFirst("input[name=agree][type=checkbox]") == null) {
+                          Portal.log(context, "Kayıt formu yok: " + SignupPage.outline(page));
                           return "Güncel kayıt formu veya onay kutusu bulunamadı.";
                       }
                       URL action = new URL(new URL(page.location()), form.attr("action"));
@@ -2381,6 +2394,87 @@ jobs:
               <foreground android:drawable="@drawable/mark"/>
               <monochrome android:drawable="@drawable/mono"/>
           </adaptive-icon>
+          EOF
+
+          cat > app/src/main/java/com/turing/login/SignupPage.java <<'EOF'
+          package com.turing.login;
+
+          import java.util.LinkedHashSet;
+          import java.util.Locale;
+          import java.util.Set;
+          import java.util.regex.Matcher;
+          import java.util.regex.Pattern;
+          import org.jsoup.nodes.Document;
+          import org.jsoup.nodes.Element;
+
+          /** Finds the way from the portal's landing page to its TCKN registration form. */
+          final class SignupPage {
+              private static final Pattern REDIRECT = Pattern.compile(
+                      "location(?:\\.href)?\\s*(?:=|\\.replace\\(|\\.assign\\()\\s*[\"']([^\"'#][^\"']*)[\"']");
+              private static final Pattern LINK = Pattern.compile("login_link_(?!process\\b)[A-Za-z0-9]+");
+
+              /** The portal writes the same choice in several ways: "TCKN", "T.C. Kimlik No", "TCKN ile kayıt". */
+              static boolean isTckn(String text) {
+                  String plain = text.replace('İ', 'i').replace('I', 'i').replace('ı', 'i').toLowerCase(Locale.ROOT).replaceAll("[^a-zçğöşü]", "");
+                  if (plain.contains("yabanc") || plain.contains("foreign") || plain.contains("pasaport") || plain.contains("passport")) return false;
+                  return plain.contains("tckn") || plain.contains("tckimlik") || plain.contains("kimlikno")
+                          || plain.contains("kimliknumara") || plain.contains("turkishid");
+              }
+
+              static Element form(Document page) { return page.selectFirst("form#signupForm[method=post]"); }
+
+              /** Address of the TCKN form as written in the page, or null. */
+              static String link(Document page) {
+                  for (Element option : page.select("#regselect option[value], select option[value]")) {
+                      if (usable(option.attr("value")) && isTckn(option.text())) return option.attr("value").trim();
+                  }
+                  for (Element link : page.select("a[href]")) {
+                      if (usable(link.attr("href")) && isTckn(link.text())) return link.attr("href").trim();
+                  }
+                  // Choices written by a script: accept only a page that offers a single registration address.
+                  String html = page.html();
+                  Set<String> found = new LinkedHashSet<>();
+                  Matcher match = LINK.matcher(html);
+                  while (match.find()) found.add(match.group());
+                  return found.size() == 1 && isTckn(html) ? "/" + found.iterator().next() : null;
+              }
+
+              private static boolean usable(String address) {
+                  String value = address.trim().toLowerCase(Locale.ROOT);
+                  return !value.isEmpty() && !value.startsWith("#") && !value.startsWith("javascript:");
+              }
+
+              /** Next address when the page only forwards the browser, or null. */
+              static String redirect(Document page) {
+                  if (page.selectFirst("select, input:not([type=hidden])") != null) return null;
+                  Element meta = page.selectFirst("meta[http-equiv=refresh][content]");
+                  if (meta != null) {
+                      Matcher match = Pattern.compile("url\\s*=\\s*[\"']?([^\"';]+)", Pattern.CASE_INSENSITIVE).matcher(meta.attr("content"));
+                      if (match.find()) return match.group(1).trim();
+                  }
+                  for (Element script : page.select("script")) {
+                      Matcher match = REDIRECT.matcher(script.data());
+                      if (match.find()) return match.group(1).trim();
+                  }
+                  return null;
+              }
+
+              /** Structure only, for the diagnostic history: no field values and no address parameters. */
+              static String outline(Document page) {
+                  StringBuilder text = new StringBuilder("sayfa=");
+                  text.append(page.location().replaceAll("[?#].*", "")).append(" başlık=").append(cut(page.title(), 40))
+                          .append(" boyut=").append(page.html().length()).append(" seçenekler=[");
+                  for (Element option : page.select("option")) {
+                      if (text.length() > 500) break;
+                      text.append(cut(option.text(), 30)).append(usable(option.attr("value")) ? "" : "(adres yok)").append("; ");
+                  }
+                  text.append("] formlar=[");
+                  for (Element form : page.select("form")) text.append(cut(form.id() + "/" + form.attr("name"), 30)).append("; ");
+                  return text.append("] kayıt adresi=").append(LINK.matcher(page.html()).find() ? "var" : "yok").toString();
+              }
+
+              private static String cut(String text, int length) { return text.length() > length ? text.substring(0, length) : text; }
+          }
           EOF
 
           cat > app/src/main/java/com/turing/login/SmsCode.java <<'EOF'
