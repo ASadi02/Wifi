@@ -126,7 +126,7 @@ jobs:
                       </intent-filter>
                   </activity>
                   <activity android:name=".RegisterActivity" android:launchMode="singleTop" android:exported="false" />
-                  <activity android:name=".JoinActivity" android:exported="false"
+                  <activity android:name=".JoinActivity" android:exported="false" android:taskAffinity=""
                       android:excludeFromRecents="true" android:launchMode="singleTop"
                       android:theme="@android:style/Theme.Translucent.NoTitleBar" />
                   <service android:name=".MonitorService" android:exported="false" android:stopWithTask="false" android:foregroundServiceType="connectedDevice" />
@@ -501,7 +501,7 @@ jobs:
                   }
               }
 
-              private static Probe probeFully(Network wifi) throws InterruptedException {
+              static Probe probeFully(Network wifi) throws InterruptedException {
                   Probe result = probe(wifi, ALL, 4500);
                   if (result != null) return result;
                   Thread.sleep(500); // A network that has just connected can lose its first packets.
@@ -517,7 +517,7 @@ jobs:
                * Android keeps routing the phone over mobile data until it has re-checked the Wi-Fi itself, which
                * can take minutes after a login it did not see. Reporting working access makes it re-check now.
                */
-              private static boolean settle(Context context, Network wifi) throws InterruptedException {
+              static boolean settle(Context context, Network wifi) throws InterruptedException {
                   ConnectivityManager manager = context.getSystemService(ConnectivityManager.class);
                   for (int i = 0; i < 20; i++) {
                       if (has(context, wifi, NetworkCapabilities.NET_CAPABILITY_VALIDATED)) return true;
@@ -985,7 +985,7 @@ jobs:
                           entries[0].requestFocus();
                           return false;
                       }
-                      SharedPreferences.Editor editor = cfg.edit().putBoolean("auto_register", agree.isChecked());
+                      SharedPreferences.Editor editor = cfg.edit().putBoolean("auto_register", agree.isChecked()).remove("reg_time");
                       if (!id.equals(cfg.getString("tckn",""))) {
                           editor.remove("sifre").remove("rejected").putBoolean("monitor",false);
                           stopService(new Intent(this, MonitorService.class));
@@ -1134,7 +1134,7 @@ jobs:
                   boolean register = this instanceof RegisterWidget;
                   int flags = PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE;
                   Intent open = new Intent(ctx, JoinActivity.class)
-                          .setAction(register ? LoginService.REGISTER : LoginService.LOGIN);
+                          .setAction(register ? LoginService.REGISTER : LoginService.LOGIN).putExtra(JoinActivity.WIDGET, true);
                   PendingIntent tap = PendingIntent.getActivity(ctx, 0, open, flags);
                   RemoteViews views = new RemoteViews(ctx.getPackageName(), register ? R.layout.register_widget : R.layout.widget);
                   String state = ctx.getSharedPreferences("cfg", Context.MODE_PRIVATE).getString(register ? "register_state" : "state", "");
@@ -1230,7 +1230,7 @@ jobs:
               private final Runnable giveUp = () -> { stopListening(); rest(); };
               private SharedPreferences cfg;
               private BroadcastReceiver receiver;
-              private boolean busy, loginNext;
+              private boolean busy, loginNext, refused;
               private long codeAt = -SMS_WAIT;
 
               static PendingIntent tap(Context context, String action, int flags) {
@@ -1275,6 +1275,8 @@ jobs:
                   }
                   MonitorService.ensure(this);
                   if (LISTEN.equals(action)) {
+                      refused = false;
+                      cfg.edit().putLong("reg_time", System.currentTimeMillis()).apply();
                       listen();
                       rest();
                       return START_NOT_STICKY;
@@ -1390,8 +1392,9 @@ jobs:
 
               private void finishJob(boolean register, String result, double seconds) {
                   busy = false;
-                  boolean sent = result.equals(Signup.SENT);
-                  boolean ok = sent || result.startsWith(Portal.DONE) || result.startsWith(Portal.ONLINE);
+                  boolean sent = result.equals(Signup.SENT) || result.equals(Signup.PENDING);
+                  refused = result.startsWith(Signup.REFUSED);
+                  boolean ok = sent || result.equals(Signup.ALREADY) || result.startsWith(Portal.DONE) || result.startsWith(Portal.ONLINE);
                   if (loginNext) {
                       // The SMS arrived before the registration job had ended.
                       loginNext = false;
@@ -1399,10 +1402,12 @@ jobs:
                       run(false);
                       return;
                   }
-                  if (register && !sent && !result.equals(Signup.UNCLEAR)) stopListening();
-                  phase = receiver != null ? WAITING_SMS : IDLE;
-                  show(sent && receiver != null ? "Kayıt gönderildi. SMS gelince giriş kendiliğinden yapılacak."
-                          : result + " · " + seconds + " sn");
+                  // After a refusal it keeps listening quietly: an SMS that arrives anyway is the better proof.
+                  if (register && !sent && !refused && !result.equals(Signup.UNCLEAR)) stopListening();
+                  phase = receiver != null && !refused ? WAITING_SMS : IDLE;
+                  show(sent && receiver != null ? result.equals(Signup.PENDING) ? "Kayıt az önce gönderildi, SMS bekleniyor."
+                                  : "Kayıt gönderildi. SMS gelince giriş kendiliğinden yapılacak."
+                          : sent || refused || result.equals(Signup.ALREADY) ? result : result + " · " + seconds + " sn");
                   setState(register, ok ? "ok" : "error");
                   if (sent) offerSms(receiver != null);
                   rest();
@@ -1411,9 +1416,9 @@ jobs:
               /** Stays in the foreground while an SMS is expected, otherwise ends the service. */
               private void rest() {
                   if (busy) return;
-                  phase = receiver != null ? WAITING_SMS : IDLE;
+                  phase = receiver != null && !refused ? WAITING_SMS : IDLE;
                   cfg.edit().putLong("tick", SystemClock.elapsedRealtime()).apply();
-                  if (receiver != null) foreground("SMS bekleniyor…");
+                  if (receiver != null) foreground(refused ? "Turing SMS’i dinleniyor" : "SMS bekleniyor…");
                   else {
                       stopForeground(true);
                       stopSelf();
@@ -1523,6 +1528,14 @@ jobs:
               private boolean closed;
               private volatile boolean submitted;
               private Runnable release = () -> { };
+              private volatile boolean everSubmitted;
+              // The SMS is the final proof: once its password is stored, this screen is no longer needed.
+              private final SharedPreferences.OnSharedPreferenceChangeListener received = (prefs, key) -> {
+                  if ("sifre".equals(key) && everSubmitted && !isFinishing()) {
+                      setResult(RESULT_OK);
+                      finish();
+                  }
+              };
 
               public void onCreate(Bundle state) {
                   super.onCreate(state);
@@ -1538,6 +1551,7 @@ jobs:
                   root.addView(status);
                   setContentView(root);
                   release = Portal.hold(this);
+                  getSharedPreferences("cfg", MODE_PRIVATE).registerOnSharedPreferenceChangeListener(received);
                   connect();
               }
               private void connect() {
@@ -1584,7 +1598,7 @@ jobs:
                           if (allowed(req.getUrl())) {
                               if (req.isForMainFrame() && "POST".equals(req.getMethod())
                                       && "/login_link_process".equals(req.getUrl().getPath())) {
-                                  submitted = true;
+                                  submitted = everSubmitted = true;
                                   LoginService.send(RegisterActivity.this, LoginService.LISTEN);
                               }
                               return null;
@@ -1620,13 +1634,18 @@ jobs:
                   submitted = false;
                   status.setText("Kayıt sonucu belirsiz. Tekrar denemeden önce SMS’i kontrol et.");
               }
-              /** The portal shows the form again when it refuses the registration; any other page means it was accepted. */
+              /** The portal shows the form again even after a success, so only a message about a problem counts as a refusal. */
               private void checkSubmitted(WebView view) {
-                  view.evaluateJavascript("(function(){if(document.getElementById('signupForm'))return 'form';"
-                          + "return /başarısız|hatalı|geçersiz|failed/i.test(document.body?document.body.innerText:'')?'error':'ok'})()", answer -> {
+                  view.evaluateJavascript("(function(){var f=document.getElementById('signupForm'),t='';"
+                          + "if(!f)t=document.body?document.body.innerText:'';"
+                          + "else{var m=document.querySelector('input[name=statusmsg]');if(m)t=m.value;"
+                          + "document.querySelectorAll('[class*=alert],[class*=error],[class*=message]').forEach(function(e){"
+                          + "if(e.offsetParent&&!e.querySelector('form,input,select'))t+=' '+e.innerText})}"
+                          + "return /başarısız|hata|geçersiz|yanlış|uyuşmu|doğrulanamadı|gönderilemedi|failed|invalid/i.test(t)?'error':'ok'})()", answer -> {
                       if (closed || !submitted || isFinishing()) return;
                       submitted = false;
                       if (!"\"ok\"".equals(answer)) {
+                          getSharedPreferences("cfg", MODE_PRIVATE).edit().remove("reg_time").apply();
                           status.setText("Portal kaydı kabul etmemiş olabilir. Sayfadaki mesajı kontrol et.");
                           return;
                       }
@@ -1701,6 +1720,7 @@ jobs:
                   if (web != null) { web.stopLoading(); web.destroy(); }
                   if (bound) manager.bindProcessToNetwork(null);
                   release.run();
+                  getSharedPreferences("cfg", MODE_PRIVATE).unregisterOnSharedPreferenceChangeListener(received);
                   super.onDestroy();
               }
           }
@@ -1753,7 +1773,6 @@ jobs:
           import java.io.IOException;
           import java.net.CookieManager;
           import java.net.URL;
-          import java.util.Locale;
           import org.jsoup.Jsoup;
           import org.jsoup.nodes.Element;
           import org.jsoup.nodes.Document;
@@ -1763,6 +1782,10 @@ jobs:
               static final String HOST = "192.168.1.20";
               static final String SENT = "Kayıt isteği gönderildi. Gelen SMS şifresini gir.";
               static final String UNCLEAR = "Kayıt sonucu belirsiz. Tekrar denemeden önce SMS’i kontrol et.";
+              static final String PENDING = "Kayıt az önce gönderildi. Gelen SMS şifresini gir.";
+              static final String ALREADY = "Zaten bağlısın, kayıt gerekmiyor";
+              static final String REFUSED = "Portal kaydı kabul etmedi: ";
+              private static final long REPEAT_AFTER = 3 * 60_000L;
               private final Network wifi;
               private final CookieManager cookies = new CookieManager();
 
@@ -1791,6 +1814,18 @@ jobs:
                   throw new IOException("Portal redirects");
               }
 
+              /** The preselected country, otherwise the one with the saved code. */
+              private static String country(Element form, String code) {
+                  Element chosen = form.selectFirst("select[name=countries] option[selected][value]");
+                  if (chosen != null && !chosen.val().isEmpty()) return chosen.val();
+                  String digits = code.replaceAll("[^0-9]", "");
+                  if (digits.isEmpty()) digits = "90";
+                  for (Element option : form.select("select[name=countries] option[value]")) {
+                      if (option.val().replaceAll("[^0-9]", "").equals(digits) || option.text().matches(".*\\+\\s*" + digits + "(?![0-9]).*")) return option.val();
+                  }
+                  return null;
+              }
+
               static String run(Context context, SharedPreferences cfg) {
                   if (!cfg.getBoolean("auto_register", false)) return "Otomatik kayıt için uygulamada KVKK ve kayıt onayını ver.";
                   String identity = cfg.getString("tckn", "");
@@ -1801,13 +1836,21 @@ jobs:
                   if (!identity.matches("[0-9]{11}") || first.isEmpty() || last.isEmpty() || !mobile.matches("[0-9]{10}")) {
                       return "Kayıt için TCKN, ad, soyad ve 10 haneli cep numaranı kaydet.";
                   }
+                  // A second tap right after a registration must not order another SMS.
+                  long sentAt = cfg.getLong("reg_time", 0), age = System.currentTimeMillis() - sentAt;
+                  if (age >= 0 && age < REPEAT_AFTER && cfg.getLong("sifre_time", 0) < sentAt) return PENDING;
                   String stage = "Wi-Fi bağlantısı";
                   boolean submitting = false;
                   try {
                       Network wifi = Portal.awaitWifi(context);
                       if (wifi == null || !Portal.onTuring(context)) return "Turing Wi-Fi ağı doğrulanamadı.";
-                      String magic = Portal.findPortalMagic(wifi);
-                      if (magic == null) return "Kayıt portalı bulunamadı. Oturum zaten açık olabilir.";
+                      Portal.Probe state = Portal.probeFully(wifi);
+                      if (state == null) return "Kayıt portalına ulaşılamadı. Tekrar dene.";
+                      if (state.online) {
+                          Portal.settle(context, wifi);
+                          return ALREADY;
+                      }
+                      String magic = state.magic;
                       Signup flow = new Signup(wifi);
                       stage = "Kayıt sayfası";
                       Portal.Response gateway = Portal.request(wifi, AUTH + magic, null, flow.cookies, null);
@@ -1843,12 +1886,19 @@ jobs:
 
                       java.util.Map<String,String> fields = new java.util.LinkedHashMap<>();
                       for (Element input : form.select("input[type=hidden][name]:not([disabled])")) fields.put(input.attr("name"), input.val());
-                      Element register = form.selectFirst("input[type=submit][name=register]:not([disabled])");
-                      Element country = form.selectFirst("select[name=countries] option[selected][value]");
-                      if (register == null || country == null) return "Gönderim düğmesi veya ülke kodu bulunamadı.";
+                      Element register = form.selectFirst("input[type=submit][name=register]:not([disabled]), button[name=register]:not([disabled])");
+                      if (register == null) {
+                          Portal.log(context, "Kayıt düğmesi yok: " + SignupPage.outline(page));
+                          return "Portal şu an yeni kayıt almıyor. Bugün gelen SMS şifresi varsa onunla gir.";
+                      }
+                      String country = country(form, cfg.getString("countries", "+90"));
+                      if (country == null && !fields.containsKey("countries")) {
+                          Portal.log(context, "Ülke kodu yok: " + SignupPage.outline(page));
+                          return "Portalda ülke kodu bulunamadı.";
+                      }
                       fields.put("register", register.val());
                       fields.put("agree", "on");
-                      fields.put("countries", country.val());
+                      if (country != null) fields.put("countries", country);
                       fields.put("username", identity);
                       fields.put("firstname", first);
                       fields.put("lastname", last);
@@ -1861,10 +1911,26 @@ jobs:
                           body.append(Portal.encode(field.getKey())).append('=').append(Portal.encode(field.getValue()));
                       }
                       if (!wifi.equals(Portal.findWifi(context))) return "Kayıt sırasında Wi-Fi değişti.";
+                      java.util.Set<String> before = SignupPage.messages(page);
                       submitting = true;
+                      cfg.edit().putLong("reg_time", System.currentTimeMillis()).apply();
                       Portal.Response response = Portal.request(wifi, action.toString(), body.toString(), flow.cookies, page.location());
-                      if (response.status >= 400) return "Portal kayıt isteğine HTTP " + response.status + " döndürdü.";
-                      if (response.body.toLowerCase(Locale.ROOT).contains("id=\"signupform\"")) return "Portal kayıt formunu yeniden gösterdi. Bilgilerini kontrol et.";
+                      if (response.status >= 400) {
+                          cfg.edit().remove("reg_time").apply();
+                          return "Portal kayıt isteğine HTTP " + response.status + " döndürdü.";
+                      }
+                      // The portal shows the same form again after a successful registration, so the form alone
+                      // says nothing. Only a new message that names a problem counts as a refusal.
+                      Document answer = Jsoup.parse(response.body, action.toString());
+                      java.util.Set<String> messages = SignupPage.messages(answer);
+                      messages.removeAll(before);
+                      Portal.log(context, "Portal yanıtı: HTTP " + response.status + " form=" + (SignupPage.form(answer) != null)
+                              + " yeni mesajlar=" + messages);
+                      for (String message : messages) {
+                          if (!SignupPage.refusal(message)) continue;
+                          cfg.edit().remove("reg_time").apply();
+                          return REFUSED + message;
+                      }
                       return SENT;
                   } catch (InterruptedException e) {
                       Thread.currentThread().interrupt();
@@ -1898,8 +1964,10 @@ jobs:
           import android.os.Bundle;
           import android.os.Handler;
           import android.os.Looper;
+          import android.os.SystemClock;
           import android.provider.Settings;
           import android.view.Gravity;
+          import android.view.MotionEvent;
           import android.widget.FrameLayout;
           import android.widget.TextView;
           import android.widget.Toast;
@@ -1909,9 +1977,14 @@ jobs:
           public class JoinActivity extends Activity {
               private static final int ADD = 10, PICK = 11, LOCATION = 12;
               private static final long JOIN_WAIT = 10_000;
+              static final String WIDGET = "widget";
+              private static final long DOUBLE_TAP = 400;
+              private static long lastTap = -10_000;
+              private static String lastAction;
               private final Handler handler = new Handler(Looper.getMainLooper());
               private ConnectivityManager connectivity;
-              private boolean listening, resumed, started, joining;
+              private boolean listening, resumed, started, joining, waiting;
+              private long tapEnd;
               private int pending;
               private Runnable release = () -> { };
 
@@ -1924,6 +1997,20 @@ jobs:
                   super.onCreate(state);
                   connectivity = getSystemService(ConnectivityManager.class);
                   if (state != null) pending = state.getInt("pending");
+                  else if (getIntent().getBooleanExtra(WIDGET, false)) {
+                      if (secondTap(getIntent())) {
+                          openApp();
+                          return;
+                      }
+                      tapEnd = SystemClock.elapsedRealtime() + DOUBLE_TAP;
+                      // Login starts at once because repeating it is harmless. A registration orders an SMS, so it
+                      // first waits to see whether the user is only opening the app.
+                      waiting = LoginService.REGISTER.equals(getIntent().getAction());
+                      if (waiting) handler.postDelayed(() -> {
+                          waiting = false;
+                          if (resumed) proceed();
+                      }, DOUBLE_TAP);
+                  }
                   Portal.watchWifi(this);
                   connectivity.registerNetworkCallback(Portal.wifiRequest(), listener);
                   listening = true;
@@ -1938,6 +2025,47 @@ jobs:
               @Override protected void onResume() {
                   super.onResume();
                   resumed = true;
+                  proceed();
+              }
+
+              /** Two quick taps on the same widget open the app. */
+              private static boolean secondTap(Intent intent) {
+                  long now = SystemClock.elapsedRealtime();
+                  boolean second = now - lastTap < DOUBLE_TAP + 200 && String.valueOf(intent.getAction()).equals(lastAction);
+                  lastTap = second ? -10_000 : now;
+                  lastAction = String.valueOf(intent.getAction());
+                  return second;
+              }
+
+              private void openApp() {
+                  started = true;
+                  waiting = false;
+                  handler.removeCallbacksAndMessages(null);
+                  lastTap = -10_000;
+                  startActivity(new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP
+                          | Intent.FLAG_ACTIVITY_SINGLE_TOP));
+                  finish();
+              }
+
+              private boolean tapWindow() { return !isFinishing() && SystemClock.elapsedRealtime() < tapEnd; }
+
+              /** The second tap reaches the home screen again while this step is still opening. */
+              @Override protected void onNewIntent(Intent intent) {
+                  super.onNewIntent(intent);
+                  if (intent.getBooleanExtra(WIDGET, false) && !isFinishing() && secondTap(intent)) openApp();
+              }
+
+              /** Once this invisible step covers the home screen, the second tap lands here instead. */
+              @Override public boolean dispatchTouchEvent(MotionEvent event) {
+                  if (event.getActionMasked() == MotionEvent.ACTION_DOWN && tapWindow()) {
+                      openApp();
+                      return true;
+                  }
+                  return super.dispatchTouchEvent(event);
+              }
+
+              private void proceed() {
+                  if (waiting || isFinishing()) return;
                   if (dispatch() || started || pending != 0 || joining) return;
                   // Asked once. Without it the app still works, but it cannot trigger a Wi-Fi scan.
                   if (!Portal.hasSsidPermission(this) && !getPreferences(MODE_PRIVATE).getBoolean("location_asked", false)) {
@@ -2129,13 +2257,15 @@ jobs:
               }
 
               private boolean dispatch() {
-                  if (started || isFinishing() || !resumed || Portal.readyWifi(this) == null) return false;
+                  if (started || waiting || isFinishing() || !resumed || Portal.readyWifi(this) == null) return false;
                   started = true;
                   Intent work = new Intent(this, LoginService.class).setAction(getIntent().getAction());
                   try {
                       if (Build.VERSION.SDK_INT >= 26) startForegroundService(work);
                       else startService(work);
-                      finish();
+                      // Stays invisible for a moment so that a second tap can still open the app.
+                      if (tapWindow()) handler.postDelayed(this::finish, tapEnd - SystemClock.elapsedRealtime());
+                      else finish();
                   } catch (IllegalStateException | SecurityException e) {
                       end("Android widget işlemini başlatamadı. Tekrar dene.");
                   }
@@ -2459,6 +2589,34 @@ jobs:
                   return null;
               }
 
+              /**
+               * Messages the portal shows on a page. Texts built into the page for form checks are returned too, so
+               * compare with the page before the registration to find the new ones. Longer numbers are hidden.
+               */
+              static Set<String> messages(Document page) {
+                  Set<String> found = new LinkedHashSet<>();
+                  for (Element field : page.select("input[name=statusmsg]")) keep(found, field.val());
+                  for (Element box : page.select("[class*=alert], [class*=error], [class*=success], [class*=warning], [class*=message], [id*=message], [id*=error]")) {
+                      if (box.selectFirst("form, input, select") == null) keep(found, box.text());
+                  }
+                  for (Element script : page.select("script")) {
+                      Matcher match = Pattern.compile("(?:alert|swal|toastr\\.\\w+)\\s*\\(\\s*(?:\"([^\"]+)\"|'([^']+)')").matcher(script.data());
+                      while (match.find()) keep(found, match.group(1) != null ? match.group(1) : match.group(2));
+                  }
+                  return found;
+              }
+
+              private static void keep(Set<String> found, String text) {
+                  String clean = text.replaceAll("\\s+", " ").trim().replaceAll("[0-9]{4,}", "•••");
+                  if (!clean.isEmpty()) found.add(cut(clean, 160));
+              }
+
+              /** True when the message says that the registration was refused. */
+              static boolean refusal(String message) {
+                  String text = message.replace('İ', 'i').replace('I', 'ı').toLowerCase(Locale.ROOT).replace('ı', 'i');
+                  return text.matches(".*(hata|geçersiz|başarisiz|yanliş|uyuşmuyor|uyuşmadi|doğrulanamadi|eksik|bulunamadi|gönderilemedi|yapilamadi|invalid|fail|error|wrong).*");
+              }
+
               /** Structure only, for the diagnostic history: no field values and no address parameters. */
               static String outline(Document page) {
                   StringBuilder text = new StringBuilder("sayfa=");
@@ -2470,7 +2628,12 @@ jobs:
                   }
                   text.append("] formlar=[");
                   for (Element form : page.select("form")) text.append(cut(form.id() + "/" + form.attr("name"), 30)).append("; ");
-                  return text.append("] kayıt adresi=").append(LINK.matcher(page.html()).find() ? "var" : "yok").toString();
+                  text.append("] düğmeler=[");
+                  for (Element button : page.select("input[type=submit], button")) {
+                      text.append(cut(button.attr("name"), 20)).append(button.hasAttr("disabled") ? "(kapalı)" : "").append("; ");
+                  }
+                  return text.append("] ülke seçili=").append(page.selectFirst("select[name=countries] option[selected]") != null)
+                          .append(" mesajlar=").append(cut(messages(page).toString(), 400)).append(" kayıt adresi=").append(LINK.matcher(page.html()).find() ? "var" : "yok").toString();
               }
 
               private static String cut(String text, int length) { return text.length() > length ? text.substring(0, length) : text; }
